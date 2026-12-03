@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Verify ESP32-P4 rev1.3 boot components before packaging."""
+"""Verify ESP32-P4 boot components before packaging."""
 
 import argparse
 import hashlib
@@ -19,9 +19,9 @@ def main():
     entry, = struct.unpack_from("<I", spl, 4)
     chip, _, min_rev, max_rev = struct.unpack_from("<HBHH", spl, 12)
     address, size = struct.unpack_from("<II", spl, 24)
-    if (chip, min_rev, max_rev) != (0x12, 103, 103):
-        parser.error("SPL image must target ESP32-P4 rev1.3")
-    if entry != 0x4FF2B000 or address != entry or not 0 < size < 0xB000:
+    if (chip, min_rev, max_rev) != (0x12, 103, 399):
+        parser.error("SPL image must target ESP32-P4 rev1.3..rev3.x (103..399)")
+    if entry != 0x4FF6B000 or address != entry or not 0 < size < 0xB000:
         parser.error("SPL entry or segment falls outside its reserved SRAM")
     if 32 + size >= len(spl) - 32 or spl[23] != 1:
         parser.error("SPL image has an invalid segment length or missing digest")
@@ -30,7 +30,7 @@ def main():
     uboot_size = args.uboot.stat().st_size
     if not 0 < uboot_size <= 0x2B000:
         parser.error("U-Boot proper exceeds its ESP32-P4 Linux FIT slot or is empty")
-    print(f"ESP32-P4 rev1.3: ROM SPL {len(spl)} bytes, U-Boot proper {uboot_size} bytes")
+    print(f"ESP32-P4 universal: ROM SPL {len(spl)} bytes, U-Boot proper {uboot_size} bytes")
 
 
 if __name__ == "__main__":

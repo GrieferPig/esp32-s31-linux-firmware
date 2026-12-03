@@ -4,6 +4,7 @@ P4_CROSS_COMPILE ?= $(ESP_TOOLS)/bin/riscv32-esp-elf-
 P4_ESPTOOL ?= esptool
 P4_UBOOT_PROPER := $(P4_UBOOT_OUT)/u-boot.bin
 P4_SPL_PAYLOAD := $(P4_UBOOT_OUT)/spl/u-boot-spl-dtb.bin
+# Historical artifact name; the runtime PSRAM clock is automatic.
 P4_SPL_IMAGE := $(P4_UBOOT_OUT)/spl-p4-200.bin
 # TRM ch.9 System and Memory: middle 256 KiB HP SRAM (0x4ff40000..0x4ff80000)
 # is outside the 256 KiB L2 cache window on both rev1.3 and rev3.x.
@@ -20,9 +21,9 @@ p4-uboot: | $(IMAGES_DIR)
 	python3 "$(ROOT)/tools/build/configure.py" native --kind uboot \
 		--source "$(UBOOT_DIR)" --output "$(P4_UBOOT_OUT)" \
 		--defconfig espressif_esp32p4_defconfig \
-		--fragment "$(UBOOT_DIR)/board/espressif/esp32p4/psram200.config" \
+		--fragment "$(UBOOT_DIR)/board/espressif/esp32p4/psram-auto.config" \
 		--compiler "$$(command -v "$(P4_CROSS_COMPILE)gcc")" --cross "$(P4_CROSS_COMPILE)"
-	grep -Fx 'CONFIG_ESP32P4_SPL_PSRAM_200MHZ=y' "$(P4_UBOOT_OUT)/.config"
+	grep -Fx 'CONFIG_ESP32P4_SPL_PSRAM_AUTOSPEED=y' "$(P4_UBOOT_OUT)/.config"
 	PYTHONPATH="$(UBOOT_PYTHONPATH)$${PYTHONPATH:+:$$PYTHONPATH}" \
 		python3 "$(ROOT)/tools/build/host_python.py" --python "$(HOST_PYTHON)" \
 		--shim "$(P4_UBOOT_OUT)/.host-python" -- \

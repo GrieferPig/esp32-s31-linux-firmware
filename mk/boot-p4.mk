@@ -1,17 +1,19 @@
-# ESP32-P4 rev1.3. The consumer packs U-Boot proper into its Linux FIT.
+# ESP32-P4 universal (rev1.3 and rev3.x). The consumer packs U-Boot proper into its Linux FIT.
 P4_UBOOT_OUT := $(BUILD_DIR)/u-boot-p4
 P4_CROSS_COMPILE ?= $(ESP_TOOLS)/bin/riscv32-esp-elf-
 P4_ESPTOOL ?= esptool
 P4_UBOOT_PROPER := $(P4_UBOOT_OUT)/u-boot.bin
 P4_SPL_PAYLOAD := $(P4_UBOOT_OUT)/spl/u-boot-spl-dtb.bin
+# Historical artifact name; the runtime PSRAM clock is automatic.
 P4_SPL_IMAGE := $(P4_UBOOT_OUT)/spl-p4-200.bin
-# TRM ch.9 System and Memory: both entries are in HP SRAM.
-P4_SPL_ENTRY := 0x4ff2b000
-P4_UBOOT_ENTRY := 0x4ff00000
+# TRM ch.9 System and Memory: middle 256 KiB HP SRAM (0x4ff40000..0x4ff80000)
+# is outside the 256 KiB L2 cache window on both rev1.3 and rev3.x.
+P4_SPL_ENTRY := 0x4ff6b000
+P4_UBOOT_ENTRY := 0x4ff40000
 
 .PHONY: p4-uboot
 p4-uboot: | $(IMAGES_DIR)
-	@echo "--- ESP32-P4 rev1.3 SPL + U-Boot proper ---"
+	@echo "--- ESP32-P4 universal SPL + U-Boot proper (rev1.3..rev3.x) ---"
 	@test -f "$(UBOOT_DIR)/configs/espressif_esp32p4_defconfig" || { \
 		echo 'ERROR: run git submodule update --init --depth 1 u-boot-esp32-s31' >&2; exit 1; }
 	command -v "$(P4_CROSS_COMPILE)gcc"
@@ -19,9 +21,9 @@ p4-uboot: | $(IMAGES_DIR)
 	python3 "$(ROOT)/tools/build/configure.py" native --kind uboot \
 		--source "$(UBOOT_DIR)" --output "$(P4_UBOOT_OUT)" \
 		--defconfig espressif_esp32p4_defconfig \
-		--fragment "$(UBOOT_DIR)/board/espressif/esp32p4/psram200.config" \
+		--fragment "$(UBOOT_DIR)/board/espressif/esp32p4/psram-auto.config" \
 		--compiler "$$(command -v "$(P4_CROSS_COMPILE)gcc")" --cross "$(P4_CROSS_COMPILE)"
-	grep -Fx 'CONFIG_ESP32P4_SPL_PSRAM_200MHZ=y' "$(P4_UBOOT_OUT)/.config"
+	grep -Fx 'CONFIG_ESP32P4_SPL_PSRAM_AUTOSPEED=y' "$(P4_UBOOT_OUT)/.config"
 	PYTHONPATH="$(UBOOT_PYTHONPATH)$${PYTHONPATH:+:$$PYTHONPATH}" \
 		python3 "$(ROOT)/tools/build/host_python.py" --python "$(HOST_PYTHON)" \
 		--shim "$(P4_UBOOT_OUT)/.host-python" -- \
@@ -43,7 +45,7 @@ p4-uboot: | $(IMAGES_DIR)
 		--set-start "$(P4_SPL_ENTRY)" "$(P4_UBOOT_OUT)/p4-spl-payload.elf" \
 		"$(P4_UBOOT_OUT)/p4-spl-rom.elf"
 	"$(P4_ESPTOOL)" --chip esp32p4 elf2image --flash-mode dio --flash-freq 40m \
-		--flash-size 16MB --min-rev-full 103 --max-rev-full 103 \
+		--flash-size 16MB --min-rev-full 103 --max-rev-full 399 \
 		--output "$(P4_SPL_IMAGE)" "$(P4_UBOOT_OUT)/p4-spl-rom.elf"
 	python3 "$(ROOT)/tools/checks/p4_boot.py" "$(P4_SPL_IMAGE)" "$(P4_UBOOT_PROPER)"
 	cp "$(P4_SPL_IMAGE)" "$(IMAGES_DIR)/spl-p4-200.bin"

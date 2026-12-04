@@ -46,8 +46,8 @@ SHA256_COMPRESS_EXPORT = 's31_radio_sha256_compress'
 EMPTY_CLOCK_IMPORTS = frozenset(('_esp_libc_clock_array_start', '_esp_libc_clock_array_end'))
 
 class Elf:
-    def __init__(self, path: Path):
-        self.data = path.read_bytes()
+    def __init__(self, path: Path | bytes):
+        self.data = path if isinstance(path, bytes) else path.read_bytes()
         if self.data[:6] != b'\x7fELF\x01\x01':
             raise ValueError('expected little-endian ELF32')
         h = struct.unpack_from('<16sHHIIIIIHHHHHH', self.data)
@@ -117,6 +117,34 @@ def input_identity(args):
     identity['toolchain'] = toolchain_identity(files['tool_gcc'])['sha256']
     return identity
 
+def import_trampoline_source(functions, imports_section):
+    asm = ['.option norelax', f'.section {imports_section},"ax",@progbits', '.balign 4']
+    for i, name in enumerate(functions):
+        asm += [f'.globl {name}', f'.type {name},@function', f'{name}:',
+                f'lui t0,%hi(__xip_import_slots+{i * 4})',
+                f'lw t0,%lo(__xip_import_slots+{i * 4})(t0)',
+                'j __s31_import_tp_stack2' if name == 's31_linux_task_create_finalized'
+                else 'j __s31_import_tp_guard']
+    # All current imports use register arguments except finalized task
+    # creation (ten XLEN words). Logging passes a va_list pointer instead of
+    # an unbounded variadic tail. malloc_prefer ignores its preference tail
+    # in the current all-SRAM allocator. Preserve real ABI stack arguments
+    # only on a clobbered-TP slow path; never read beyond the caller's args.
+    asm += ['.type __s31_import_tp_guard,@function', '__s31_import_tp_guard:',
+            'csrr t1,sscratch', 'beq tp,t1,3f', 'addi sp,sp,-16', 'j 2f',
+            '.type __s31_import_tp_stack2,@function', '__s31_import_tp_stack2:',
+            'csrr t1,sscratch', 'beq tp,t1,3f', 'addi sp,sp,-16',
+            'lw t2,16(sp)', 'sw t2,0(sp)', 'lw t2,20(sp)', 'sw t2,4(sp)',
+            '2:', 'sw ra,12(sp)', 'sw tp,8(sp)', 'mv tp,t1',
+            'jalr t0', 'lw tp,8(sp)', 'lw ra,12(sp)', 'addi sp,sp,16', 'ret',
+            '3:', 'jr t0']
+    asm += ['.section .xip_import_slots,"aw",@progbits', '.balign 4',
+            '.globl __xip_import_slots', '__xip_import_slots:', f'.zero {len(functions) * 4}',
+            '.section .xip_vectors,"aw",@progbits', '.balign 4',
+            '.globl _mtvt_table', '_mtvt_table:', '.zero 192']
+    return asm
+
+
 def build(args):
     identity = input_identity(args)
     report_path = args.output.with_suffix('.json')
@@ -181,30 +209,7 @@ def build(args):
         if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name):
             raise ValueError('invalid import name')
     imports_section = '.s31_tx_iram.imports'
-    asm = ['.option norelax', f'.section {imports_section},"ax",@progbits', '.balign 4']
-    for i, name in enumerate(functions):
-        asm += [f'.globl {name}', f'.type {name},@function', f'{name}:',
-                f'lui t0,%hi(__xip_import_slots+{i * 4})',
-                f'lw t0,%lo(__xip_import_slots+{i * 4})(t0)',
-                'j __s31_import_tp_stack2' if name == 's31_linux_task_create_finalized'
-                else 'j __s31_import_tp_guard']
-    # All current imports use register arguments except finalized task
-    # creation (ten XLEN words). Logging passes a va_list pointer instead of
-    # an unbounded variadic tail. malloc_prefer ignores its preference tail
-    # in the current all-SRAM allocator. Preserve real ABI stack arguments
-    # only on a clobbered-TP slow path; never read beyond the caller's args.
-    asm += ['.type __s31_import_tp_guard,@function', '__s31_import_tp_guard:',
-            'csrr t1,sscratch', 'beq tp,t1,3f', 'addi sp,sp,-16', 'j 2f',
-            '.type __s31_import_tp_stack2,@function', '__s31_import_tp_stack2:',
-            'csrr t1,sscratch', 'beq tp,t1,3f', 'addi sp,sp,-16',
-            'lw t2,16(sp)', 'sw t2,0(sp)', 'lw t2,20(sp)', 'sw t2,4(sp)',
-            '2:', 'sw ra,12(sp)', 'sw tp,8(sp)', 'mv tp,t1',
-            'jalr t0', 'lw tp,8(sp)', 'lw ra,12(sp)', 'addi sp,sp,16', 'ret',
-            '3:', 'jr t0']
-    asm += ['.section .xip_import_slots,"aw",@progbits', '.balign 4',
-            '.globl __xip_import_slots', '__xip_import_slots:', f'.zero {len(functions) * 4}',
-            '.section .xip_vectors,"aw",@progbits', '.balign 4',
-            '.globl _mtvt_table', '_mtvt_table:', '.zero 192']
+    asm = import_trampoline_source(functions, imports_section)
     (out / 'radio-xip-imports.S').write_text('\n'.join(asm) + '\n')
     run(prefix + 'gcc', '-c', '-march=rv32imafc_zicsr_zifencei', '-mabi=ilp32f',
         out / 'radio-xip-imports.S', '-o', out / 'radio-xip-imports.o')

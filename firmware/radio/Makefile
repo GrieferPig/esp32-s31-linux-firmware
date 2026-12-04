@@ -18,8 +18,8 @@ endif
 # enters RADIO_OUT itself and supplies this Makefile with -f.
 ifneq ($(CURDIR),$(RADIO_OUT))
 .DEFAULT_GOAL := all
-.PHONY: all clean idf-check linux-radio linux-kbuild
-all clean idf-check linux-radio linux-kbuild:
+.PHONY: all clean idf-check linux-radio linux-kbuild radio-split-plan
+all clean idf-check linux-radio linux-kbuild radio-split-plan:
 	+@mkdir -p "$(RADIO_OUT)"; $(MAKE) -C "$(RADIO_OUT)" -f "$(RADIO_MAKEFILE)" O="$(RADIO_OUT)" $@
 else
 .DEFAULT_GOAL := all
@@ -82,7 +82,7 @@ LINUX_WRAP_APIS := r_orca_lmp_tbl_register r_os_memblock_put r_os_memblock_put_f
 
 LINUX_WRAP_FLAGS := $(addprefix -Wl$(comma)--wrap=,$(LINUX_WRAP_APIS))
 
-.PHONY: all clean idf-check linux-radio linux-kbuild
+.PHONY: all clean idf-check linux-radio linux-kbuild radio-split-plan
 
 all: linux-radio
 
@@ -124,8 +124,14 @@ $(LINUX_NET80211): $(IDF_NET80211)
 $(LINUX_SECURITY): $(IDF_SECURITY) $(RADIO_MAKEFILE)
 	$(ESP_TOOLS)/bin/riscv32-esp-elf-objcopy --globalize-symbol=s_crypto_sha_aes_lock $< $@
 
-linux_radio.raw.o: radio_stack.linux.o s31_pp_submit.o s31_vhci.o s31_vhci_pool_wake.o nofreertos_link.txt $(RADIO_SRC)/boot_flags.txt $(RADIO_SRC)/boot_linkpath.txt $(LINUX_NET80211) $(S31RTOS_LINUX_OBJS) $(RADIO_COEX_PRINTF_OBJ) $(RADIO_MAKEFILE) $(PROJECT_DIR)/tools/build/radio_tls.py $(RADIO_SRC)/prepare_xip_sections.py
-	$(ESP_CC) -nostdlib -r -Wl,--gc-sections -Wl,--unique=.iram1* -Wl,--unique=.wifi*iram* $(HEAP_WRAP_FLAGS) $(LINUX_WRAP_FLAGS) \
+RADIO_LINK_INPUTS := radio_stack.linux.o s31_pp_submit.o s31_vhci.o s31_vhci_pool_wake.o nofreertos_link.txt $(RADIO_SRC)/boot_flags.txt $(RADIO_SRC)/boot_linkpath.txt $(LINUX_NOFREERTOS_LINK) $(RADIO_COEX_PRINTF_OBJ) $(RADIO_MAKEFILE) $(PROJECT_DIR)/tools/build/radio_tls.py $(RADIO_SRC)/prepare_xip_sections.py
+RADIO_LINK_HEAD = $(ESP_CC) -nostdlib -r -Wl,--gc-sections -Wl,--unique=.iram1* -Wl,--unique=.wifi*iram* $(HEAP_WRAP_FLAGS) $(LINUX_WRAP_FLAGS)
+RADIO_LINK_TAIL = $(shell cat $(RADIO_SRC)/boot_flags.txt) $(IDF_BOOT_LINKPATH) \
+	radio_stack.linux.o s31_pp_submit.o s31_vhci.o s31_vhci_pool_wake.o $(S31RTOS_LINUX_OBJS) $(RADIO_COEX_PRINTF_OBJ) \
+	$(LINUX_NOFREERTOS_LINK) -L$(PICOLIBC_LIB) -L$(PICOLIBC_GCC) -lc -lm -lgcc -o $@
+
+linux_radio.raw.o: $(RADIO_LINK_INPUTS)
+	$(RADIO_LINK_HEAD) \
 		-Wl,--undefined=s31_radio_stack_task \
 		-Wl,--undefined=s31_radio_wifi_control_task \
 		-Wl,--undefined=s31_radio_sha256_compress \
@@ -151,13 +157,20 @@ linux_radio.raw.o: radio_stack.linux.o s31_pp_submit.o s31_vhci.o s31_vhci_pool_
 		-Wl,--undefined=s31_rtos_task_release \
 		-Wl,--undefined=s31_rtos_isr_depth \
 		-Wl,--undefined=xTaskCreatePinnedToCore \
-		$(shell cat $(RADIO_SRC)/boot_flags.txt) \
-		$(IDF_BOOT_LINKPATH) \
-		radio_stack.linux.o s31_pp_submit.o s31_vhci.o s31_vhci_pool_wake.o $(S31RTOS_LINUX_OBJS) $(RADIO_COEX_PRINTF_OBJ) \
-		$(LINUX_NOFREERTOS_LINK) \
-		-L$(PICOLIBC_LIB) -L$(PICOLIBC_GCC) -lc -lm -lgcc -o $@
+		$(RADIO_LINK_TAIL)
 	python3 $(PROJECT_DIR)/tools/build/radio_tls.py $@
 	python3 $(RADIO_SRC)/prepare_xip_sections.py $@
+
+RADIO_SPLIT_ROOTS := $(PROJECT_DIR)/tools/build/radio_split_roots.py
+linux_radio.partition.o: $(RADIO_LINK_INPUTS) $(RADIO_SPLIT_ROOTS)
+	@set -e; roots=$$(python3 $(RADIO_SPLIT_ROOTS)); test -n "$$roots"; \
+		$(RADIO_LINK_HEAD) $$(printf ' -Wl,--undefined=%s' $$roots) $(RADIO_LINK_TAIL)
+	python3 $(PROJECT_DIR)/tools/build/radio_tls.py $@
+	python3 $(RADIO_SRC)/prepare_xip_sections.py $@
+	$(ESP_TOOLS)/bin/riscv32-esp-elf-objcopy --strip-debug $@
+
+radio-split-plan: idf-check linux_radio.partition.o linux-radio-linked-imports.txt
+	python3 $(PROJECT_DIR)/tools/build/radio_partition.py --producer --summary linux_radio.partition.o
 
 linux_radio.exposed.o: linux_radio.raw.o $(RADIO_MAKEFILE)
 	$(ESP_TOOLS)/bin/riscv32-esp-elf-objcopy \
@@ -192,7 +205,7 @@ S31RTOS_LINUX_OBJS := s31_rtos/s31_rtos_core.linux.o \
 		s31_linux_locks.o s31_linux_timer.o s31_memcpy.o
 # The main rule appears above this simply-expanded list; add the prerequisites
 # here so a clean/forced build cannot reach the linker before they exist.
-linux_radio.raw.o: $(S31RTOS_LINUX_OBJS)
+linux_radio.raw.o linux_radio.partition.o: $(S31RTOS_LINUX_OBJS)
 s31_coex_printf.o: $(IDF_PATH)/components/esp_coex/src/lib_printf.c
 	$(ESP_CC) $(ESP_CFLAGS) -MMD -MP -c $< -o $@
 s31_rtos/%.o: $(RADIO_SRC)/s31_rtos/%.c $(RADIO_SRC)/s31_rtos/s31_rtos.h
@@ -236,7 +249,7 @@ ESP_CFLAGS  := -Os -mabi=ilp32f -march=$(RADIO_ISA) \
 # be rebuilt whenever the IDF configuration changes.  Without this dependency,
 # btdm_lp.c could be rebuilt with controller sleep enabled while this object
 # retained sleep_en=0, leaving the closed controller's sleep environment NULL.
-radio_stack.linux.o: $(addprefix $(RADIO_SRC)/,radio_stack.c s31_wpan.inc s31_wifi_rom_runtime.inc s31_softmac.inc s31_softmac_coex_pm.inc s31_softmac_tx_agg.inc s31_softmac_tx_reports.inc s31_rtos/s31_rtos.h) $(S31_KERNEL_DIR)/include/linux/esp32s31-radio-control.h $(RADIO_MAKEFILE) $(RADIO_SDKCONFIG)
+radio_stack.linux.o: $(addprefix $(RADIO_SRC)/,radio_stack.c s31_wpan.inc s31_wifi_rom_runtime.inc s31_softmac.inc s31_softmac_tkip.h s31_softmac_coex_pm.inc s31_softmac_tx_agg.inc s31_softmac_tx_reports.inc s31_rtos/s31_rtos.h) $(S31_KERNEL_DIR)/include/linux/esp32s31-radio-control.h $(RADIO_MAKEFILE) $(RADIO_SDKCONFIG)
 	$(ESP_CC) $(ESP_CFLAGS) -MMD -MP $(RADIO_STACK_DEFS) \
 		-I $(RADIO_SRC)/s31_rtos -idirafter $(S31_KERNEL_DIR)/include -c $< -o $@
 

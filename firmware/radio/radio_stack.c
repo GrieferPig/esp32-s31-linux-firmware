@@ -1120,25 +1120,14 @@ static int s31_radio_security_control_task(struct s31_wifi_control *request)
 
 #include "s31_wpan.inc"
 
-void s31_radio_wifi_control_task(void *arg)
+static int s31_radio_wifi_feature_control(struct s31_wifi_control *request)
 {
-	struct s31_wifi_control *request = arg;
 	unsigned int i;
 	int rc;
 
-	if (request->operation >= S31_RADIO_SECURITY_CAP &&
-	    request->operation <= S31_RADIO_DS_SIGN) {
-		rc = s31_radio_security_control_task(request);
-		goto done;
-	}
-	if (request->operation >= S31_RADIO_WPAN_CAP &&
-	    request->operation <= S31_RADIO_WPAN_ED) {
-		rc = s31_radio_wpan_control_task(request);
-		goto done;
-	}
 	rc = s31_wifi_prepare();
 	if (rc)
-		goto done;
+		return rc;
 	switch (request->operation) {
 	case S31_WIFI_SOFTMAC_TX_VIEW_CAP:
 		/* Retired per-frame locking contract; never run an old frontend. */
@@ -1152,6 +1141,7 @@ void s31_radio_wifi_control_task(void *arg)
 	case S31_WIFI_SOFTMAC_TX_AGG_CAP:
 	case S31_WIFI_SOFTMAC_TX_HE_CAP:
 	case S31_WIFI_SOFTMAC_TX_HE9_CAP:
+	case S31_WIFI_SOFTMAC_RX_TKIP_CAP:
 		rc = 0;
 		break;
 	case S31_WIFI_SOFTMAC_TX_PEER_ADD:
@@ -1247,44 +1237,48 @@ void s31_radio_wifi_control_task(void *arg)
 		rc = ESP_ERR_NOT_SUPPORTED;
 		break;
 	}
-done:
-	s31_radio_wifi_control_complete(rc);
+	return rc;
 }
 
-/* Called only before controller/PHY init, while the normal XIP mapping and
- * cache are available. Keep configuration-only code out of the hot IRAM tail. */
-static void __attribute__((noinline)) s31_radio_bt_configure_init(
-    esp_bt_controller_config_t *config, uintptr_t features)
+void s31_radio_wifi_feature_control_task(void *arg)
 {
-
-	_Static_assert(UC_BR_EDR_ACLU_TX_BUF_NB == 10 &&
-		UC_BR_EDR_DYNAMIC_ACLU_TX_BUF_NB == 0 &&
-		UC_BR_EDR_ACLU_RX_BUF_NB == 8,
-		"Native controller requires the default IDF performance buffer depths");
-
+	s31_radio_wifi_control_complete(s31_radio_wifi_feature_control(arg));
 }
 
-void s31_radio_stack_task(void *arg)
+void s31_radio_wpan_feature_control_task(void *arg)
 {
-	wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-	uintptr_t features = (uintptr_t)arg;
-	bool enable_wifi = (features & S31_RADIO_FEATURE_WIFI) != 0;
-	esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-	bool enable_bt = (features & S31_RADIO_FEATURE_BLUETOOTH) != 0;
+	s31_radio_wifi_control_complete(s31_radio_wpan_control_task(arg));
+}
+
+void s31_radio_security_feature_control_task(void *arg)
+{
+	s31_radio_wifi_control_complete(s31_radio_security_control_task(arg));
+}
+
+void s31_radio_wifi_control_task(void *arg)
+{
+	struct s31_wifi_control *request = arg;
+
+	if (request->operation >= S31_RADIO_SECURITY_CAP &&
+	    request->operation <= S31_RADIO_DS_SIGN)
+		s31_radio_security_feature_control_task(request);
+	else if (request->operation >= S31_RADIO_WPAN_CAP &&
+		 request->operation <= S31_RADIO_WPAN_ED)
+		s31_radio_wpan_feature_control_task(request);
+	else
+		s31_radio_wifi_feature_control_task(request);
+}
+
+/* Common clocks and coexistence must be brought up exactly once in the
+ * radio runtime. Neither phase calls a protocol controller entry point. */
+int s31_radio_common_prepare(void)
+{
 	int rc;
-
-	s31_radio_bt_configure_init(&bt_cfg, features);
 
 	pmu_init();
 	rc = s31_radio_clock_handoff();
-	if (rc != 0) {
-
-		if (enable_wifi)
-			s31_radio_report_wifi_init(rc);
-		if (enable_bt)
-			s31_radio_report_bt_init(rc);
-		return;
-	}
+	if (rc != 0)
+		return rc;
 	if (s31_linux_pmu_reclaim_after_radio_init)
 		s31_linux_pmu_reclaim_after_radio_init();
 	/* ESP-IDF otherwise writes directly to UART0, bypassing Linux console log
@@ -1300,6 +1294,57 @@ void s31_radio_stack_task(void *arg)
 	 * Set the same source as the ESP32-S31 esp_crypto_clk_init().
 	 */
 	sec_ll_crypto_clk_src_sel(SOC_MOD_CLK_PLL_F240M);
+	/* Re-register the OS adapter and rebuild the ROM callback dispatch table for
+	 * the relocated Linux module.  Both pointers live in retained HP SRAM.  The
+	 * dispatch table contains coex_core_* function addresses from the previous
+	 * boot image, so retaining it would mix boot-firmware callbacks with the
+	 * Linux-owned coexistence environment. */
+	g_coa_funcs_p = NULL;
+	coexist_funcs = NULL;
+	return 0;
+}
+
+int s31_radio_common_coex_init(void)
+{
+	int rc;
+
+	/* Replace the loader/FreeRTOS callbacks retained by the COEX ROM. */
+	rc = esp_coex_adapter_register(&g_coex_adapter_funcs);
+	if (rc != 0)
+		return rc;
+	/*
+	 * ESP-IDF normally performs these two calls together from its
+	 * SECONDARY system-init hook.  Registering the adapter alone leaves
+	 * the coexistence lock/environment uninitialised; esp_wifi_init() then
+	 * faults as soon as it registers its scheduler callbacks.
+	 */
+	return coex_pre_init();
+}
+
+/* Bind Wi-Fi host callbacks before its controller consumes the table. */
+int s31_radio_wifi_feature_prepare(void)
+{
+	int rc = psa_crypto_init();
+
+	if (rc != 0)
+		return rc;
+
+	/* The previous runtime has joined all owners before heap reclamation. */
+	s31_wifi_rom_runtime_begin();
+	/* Keep the closed Wi-Fi library away from the M-mode CLIC window. */
+	g_wifi_osi_funcs._set_intr = s31_wifi_set_intr;
+	g_wifi_osi_funcs._set_isr = s31_wifi_set_isr;
+	g_wifi_osi_funcs._ints_on = s31_wifi_ints_on;
+	g_wifi_osi_funcs._ints_off = s31_wifi_ints_off;
+	g_wifi_osi_funcs._is_from_isr = s31_wifi_is_from_isr;
+	return 0;
+}
+
+int s31_radio_wifi_feature_start(uintptr_t features)
+{
+	wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+	int rc;
+
 	/* Keep the explicit native-IDF coexistence baseline.  The larger Linux
 	 * direct-netdev values (32 static + 48 dynamic) reserve roughly 80 KiB of
 	 * radio heap/DMA state, but did not eliminate the Type-2 LMAC stalls during
@@ -1317,93 +1362,74 @@ void s31_radio_stack_task(void *arg)
 	wifi_cfg.ampdu_tx_enable = 1;
 
 	wifi_cfg.rx_ba_win = 6;
- if (features & S31_RADIO_FEATURE_RX_LEAN16) {
-  wifi_cfg.static_rx_buf_num = 16;
-  wifi_cfg.dynamic_rx_buf_num = 32;
-  wifi_cfg.rx_ba_win = 32;
- }
-
-	/* Re-register the OS adapter and rebuild the ROM callback dispatch table for
-	 * the relocated Linux module.  Both pointers live in retained HP SRAM.  The
-	 * dispatch table contains coex_core_* function addresses from the previous
-	 * boot image, so retaining it would mix boot-firmware callbacks with the
-	 * Linux-owned coexistence environment. */
-	g_coa_funcs_p = NULL;
-	coexist_funcs = NULL;
-	if (enable_wifi) {
-		rc = psa_crypto_init();
-
-		if (rc != 0) {
-			s31_radio_report_wifi_init(rc);
-			return;
-		}
-		/* The previous runtime has joined all owners before heap reclamation. */
-		s31_wifi_rom_runtime_begin();
-		/* Keep the closed Wi-Fi library away from the M-mode CLIC window. */
-		g_wifi_osi_funcs._set_intr = s31_wifi_set_intr;
-		g_wifi_osi_funcs._set_isr = s31_wifi_set_isr;
-		g_wifi_osi_funcs._ints_on = s31_wifi_ints_on;
-		g_wifi_osi_funcs._ints_off = s31_wifi_ints_off;
-		g_wifi_osi_funcs._is_from_isr = s31_wifi_is_from_isr;
-		/* Linux owns flash/MTD; do not let the IDF blob open its NVS backend. */
-		wifi_cfg.nvs_enable = 0;
-	}
-	/* Replace the loader/FreeRTOS callbacks retained by the COEX ROM. */
-	rc = esp_coex_adapter_register(&g_coex_adapter_funcs);
-	if (rc != 0) {
-
-		if (enable_wifi)
-			s31_radio_report_wifi_init(rc);
-		if (enable_bt)
-			s31_radio_report_bt_init(rc);
-		return;
-	}
-	/*
-	 * ESP-IDF normally performs these two calls together from its
-	 * SECONDARY system-init hook.  Registering the adapter alone leaves
-	 * the coexistence lock/environment uninitialised; esp_wifi_init() then
-	 * faults as soon as it registers its scheduler callbacks.
-	 */
-	rc = coex_pre_init();
-
-	if (rc != 0) {
-		if (enable_wifi)
-			s31_radio_report_wifi_init(rc);
-		if (enable_bt)
-			s31_radio_report_bt_init(rc);
-		return;
-	}
-	if (enable_wifi) {
-		/* ESP-IDF creates the default event loop before initialising Wi-Fi. */
-		s31_wifi_lifecycle_events = xEventGroupCreate();
-		rc = s31_wifi_lifecycle_events ? esp_event_loop_create_default() :
-			ESP_ERR_NO_MEM;
-		if (rc == 0)
-			rc = esp_wifi_init(&wifi_cfg);
-
-		if (rc == 0)
-			rc = esp_event_handler_register(WIFI_EVENT,
-							ESP_EVENT_ANY_ID,
-							s31_wifi_event, NULL);
-		s31_radio_report_wifi_init(rc);
-		if (rc != 0)
-			return;
-	} else {
-		s31_radio_report_wifi_init(0);
+	if (features & S31_RADIO_FEATURE_RX_LEAN16) {
+		wifi_cfg.static_rx_buf_num = 16;
+		wifi_cfg.dynamic_rx_buf_num = 32;
+		wifi_cfg.rx_ba_win = 32;
 	}
 
-	if (!enable_bt) {
-		s31_radio_report_bt_init(0);
-		return;
-	}
+	/* Linux owns flash/MTD; do not let the IDF blob open its NVS backend. */
+	wifi_cfg.nvs_enable = 0;
+	/* ESP-IDF creates the default event loop before initialising Wi-Fi. */
+	s31_wifi_lifecycle_events = xEventGroupCreate();
+	rc = s31_wifi_lifecycle_events ? esp_event_loop_create_default() :
+		ESP_ERR_NO_MEM;
+	if (rc == 0)
+		rc = esp_wifi_init(&wifi_cfg);
+	if (rc == 0)
+		rc = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+						s31_wifi_event, NULL);
+	return rc;
+}
+
+int s31_radio_bt_feature_init(void)
+{
+	esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+
+	_Static_assert(UC_BR_EDR_ACLU_TX_BUF_NB == 10 &&
+		UC_BR_EDR_DYNAMIC_ACLU_TX_BUF_NB == 0 &&
+		UC_BR_EDR_ACLU_RX_BUF_NB == 8,
+		"Native controller requires the default IDF performance buffer depths");
+
 	/* btdm_lp_timer_clk_init owns both the LP clock selection and its cached
 	 * frequency. With controller sleep disabled, the current SDK config uses
 	 * the internal RC source, matching the recorded stock-IDF benchmark.
 	 * Do not set only its source here: that skips frequency initialization. */
-	rc = esp_bt_controller_init(&bt_cfg);
+	return esp_bt_controller_init(&bt_cfg);
+}
 
-	s31_radio_report_bt_init(rc);
+void s31_radio_stack_task(void *arg)
+{
+	uintptr_t features = (uintptr_t)arg;
+	bool enable_wifi = (features & S31_RADIO_FEATURE_WIFI) != 0;
+	bool enable_bt = (features & S31_RADIO_FEATURE_BLUETOOTH) != 0;
+	int rc;
 
+	rc = s31_radio_common_prepare();
+	if (rc != 0)
+		goto report_common_error;
+	if (enable_wifi) {
+		rc = s31_radio_wifi_feature_prepare();
+		if (rc != 0) {
+			s31_radio_report_wifi_init(rc);
+			return;
+		}
+	}
+	rc = s31_radio_common_coex_init();
+	if (rc != 0)
+		goto report_common_error;
+
+	rc = enable_wifi ? s31_radio_wifi_feature_start(features) : 0;
+	s31_radio_report_wifi_init(rc);
+	if (rc == 0)
+		s31_radio_report_bt_init(enable_bt ? s31_radio_bt_feature_init() : 0);
+	return;
+
+report_common_error:
+	if (enable_wifi)
+		s31_radio_report_wifi_init(rc);
+	if (enable_bt)
+		s31_radio_report_bt_init(rc);
 }
 
 /* Linux installs the deferred CLIC route only after the init task has
@@ -1440,55 +1466,68 @@ void s31_radio_bt_disable_task(void *arg)
 	s31_radio_report_bt_disable(rc);
 }
 
+int s31_radio_bt_feature_deinit(void)
+{
+	int disable, deinit;
+
+	disable = esp_bt_controller_disable();
+	deinit = esp_bt_controller_deinit();
+	if (disable != 0 && disable != ESP_ERR_INVALID_STATE)
+		return disable;
+	return deinit == ESP_ERR_INVALID_STATE ? 0 : deinit;
+}
+
+int s31_radio_wifi_feature_deinit(void)
+{
+	int result = 0;
+	int rc;
+
+	esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
+				     s31_wifi_event);
+	esp_wifi_disconnect();
+	rc = esp_wifi_stop();
+	if (rc != 0 && rc != ESP_ERR_WIFI_NOT_INIT && !result)
+		result = rc;
+
+	if (s31_sm_cb_registered) {
+		pp_unregister_tx_cb(S31_SM_CB_INDEX);
+		s31_sm_cb_registered = false;
+	}
+	s31_sm_active = false;
+	memset(s31_sm_flights, 0, sizeof(s31_sm_flights));
+	rc = esp_wifi_deinit();
+	if (rc != 0 && rc != ESP_ERR_WIFI_NOT_INIT && !result)
+		result = rc;
+
+	rc = esp_event_loop_delete_default();
+	if (rc && rc != ESP_ERR_INVALID_STATE && !result)
+		result = rc;
+	if ((!rc || rc == ESP_ERR_INVALID_STATE) && s31_wifi_lifecycle_events) {
+		vEventGroupDelete(s31_wifi_lifecycle_events);
+		s31_wifi_lifecycle_events = NULL;
+	}
+	/* The next module instance may initialize Wi-Fi after BT has used the
+	 * shared modem domain.  IDF resets WIFIMAC on the init path, but an
+	 * explicit post-deinit reset also clears retained TX/RX state before
+	 * the Linux module and its interrupt mappings disappear.  Without it,
+	 * a Wi-Fi -> BT -> Wi-Fi lifecycle can associate while the second
+	 * radio worker never observes the queued DHCP frames. */
+	modem_clock_module_mac_reset(S31_PERIPH_WIFI_MODULE);
+	return result;
+}
+
 void s31_radio_shutdown_task(void *arg)
 {
 	uintptr_t features = (uintptr_t)arg;
 	int result = 0;
 	int rc;
 
-	if (features & S31_RADIO_FEATURE_BLUETOOTH) {
-		rc = esp_bt_controller_disable();
-		if (rc != 0 && rc != ESP_ERR_INVALID_STATE && !result)
-			result = rc;
-
-		rc = esp_bt_controller_deinit();
-		if (rc != 0 && rc != ESP_ERR_INVALID_STATE && !result)
-			result = rc;
-
-	}
+	if (features & S31_RADIO_FEATURE_BLUETOOTH)
+		result = s31_radio_bt_feature_deinit();
 	if (features & S31_RADIO_FEATURE_WIFI) {
-		esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID,
-					     s31_wifi_event);
-		esp_wifi_disconnect();
-		rc = esp_wifi_stop();
-		if (rc != 0 && rc != ESP_ERR_WIFI_NOT_INIT && !result)
+		rc = s31_radio_wifi_feature_deinit();
+		if (!result)
 			result = rc;
-
-		if (s31_sm_cb_registered) {
-			pp_unregister_tx_cb(S31_SM_CB_INDEX);
-			s31_sm_cb_registered = false;
-		}
-		s31_sm_active = false;
-		memset(s31_sm_flights, 0, sizeof(s31_sm_flights));
-		rc = esp_wifi_deinit();
-		if (rc != 0 && rc != ESP_ERR_WIFI_NOT_INIT && !result)
-			result = rc;
-
-		rc = esp_event_loop_delete_default();
-		if (rc && rc != ESP_ERR_INVALID_STATE && !result)
-			result = rc;
-		if ((!rc || rc == ESP_ERR_INVALID_STATE) && s31_wifi_lifecycle_events) {
-			vEventGroupDelete(s31_wifi_lifecycle_events);
-			s31_wifi_lifecycle_events = NULL;
-		}
-		/* The next module instance may initialize Wi-Fi after BT has used the
-		 * shared modem domain.  IDF resets WIFIMAC on the init path, but an
-		 * explicit post-deinit reset also clears retained TX/RX state before
-		 * the Linux module and its interrupt mappings disappear.  Without it,
-		 * a Wi-Fi -> BT -> Wi-Fi lifecycle can associate while the second
-		 * radio worker never observes the queued DHCP frames. */
-		modem_clock_module_mac_reset(S31_PERIPH_WIFI_MODULE);
-
 	}
 	s31_radio_report_shutdown(result);
 }

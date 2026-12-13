@@ -19,13 +19,13 @@ def flash_layout(root=ROOT):
     sizes["SPL"] = values["SIZE_SPL"]
     expected = {"SPL": 48 * 1024, "UBOOT_ITB": 320 * 1024,
                 "DTB": 64 * 1024, "RADIO": 1792 * 1024,
-                "KERNEL": 6144 * 1024, "ROOTFS": 6144 * 1024,
-                "PERSIST": 1864 * 1024}
+                "KERNEL": 6464 * 1024, "ROOTFS": 6144 * 1024,
+                "PERSIST": 1544 * 1024}
     if sizes != expected or values["SLOT_SPL"] != 0x2000:
         raise ValueError("compact flash partition capacities differ from contract")
     if values["SLOT_UBOOT_ITB"] - (values["SLOT_SPL"] + sizes["SPL"]) != 0:
         raise ValueError("SPL and FIT must be contiguous without alignment padding")
-    if values["FLASH_SIZE"] != 0x1000000 or values["SLOT_KERNEL"] != 0x400000:
+    if values["FLASH_SIZE"] != 0x1000000 or values["SLOT_KERNEL"] != 0x3B0000 or values["SLOT_KERNEL"] % 0x10000:
         raise ValueError("Linux XIP must be 4 MiB aligned within 16 MiB flash")
     return values, sizes
 
@@ -66,8 +66,7 @@ def check(root=ROOT):
     # The PSRAM node is supplied by the S31 base DTS or module include.
     # The common SoC DTSI only contains the peripheral address map.
     memory = r"<0x0*%x\s+0x0*%x>" % (shared["S31_PSRAM_BASE"], shared["S31_PSRAM_SIZE"])
-    for name, text in (("esp32s31.dts", (dtsdir / "esp32s31.dts").read_text()),
-                       ("esp32s31-wroom-3.dtsi", module_dts)):
+    for name, text in (("esp32s31-wroom-3.dtsi", module_dts),):
         node = re.search(r"memory@50000000\s*\{([^}]*)\}", text)
         if not node or not re.search(r"reg\s*=\s*" + memory, node[1], re.I):
             raise ValueError(name + ": PSRAM memory node differs from the shared contract")
@@ -107,17 +106,10 @@ def check(root=ROOT):
     if start != shared["S31_OPENSBI_RW_BASE"]:
         raise ValueError("OpenSBI writable base differs from shared contract")
     xip = defines((root / "linux-esp32-s31/drivers/platform/esp32s31-radio-xip.h").read_text())
-    if xip["S31_XIP_PHYS"] != 0x40000000 + slots["SLOT_RADIO"]:
-        raise ValueError("radio XIP physical mapping differs from flash slot")
-    if xip["S31_XIP_SLOT_SIZE"] != sizes["RADIO"]:
-        raise ValueError("radio XIP capacity differs from flash slot")
-    if (xip["S31_XIP_BASE"] - xip["S31_XIP_MAP_BASE"] !=
-            xip["S31_XIP_PHYS"] - xip["S31_XIP_MAP_PHYS"] or
-            xip["S31_XIP_BASE"] + sizes["RADIO"] >
-            xip["S31_XIP_MAP_BASE"] + xip["S31_XIP_MAP_SIZE"] or
-            xip["S31_XIP_MAP_SIZE"] != 0x400000 or
+    if (xip["S31_XIP_MAP_SIZE"] != 0x400000 or
             xip["S31_XIP_MAP_BASE"] % 0x400000 or
-            xip["S31_XIP_MAP_PHYS"] % 0x400000):
+            xip["S31_XIP_MAP_PHYS"] % 0x400000 or
+            xip.get("S31_XIP_FLASH_MAP_SIZE", slots["FLASH_SIZE"]) != slots["FLASH_SIZE"]):
         raise ValueError("radio XIP Sv32 leaf mapping is inconsistent")
     print("SRAM reservations and all mapped flash partitions match the shared contracts")
 

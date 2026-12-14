@@ -18,14 +18,14 @@ def flash_layout(root=ROOT):
     sizes = dict(zip(SLOTS, (b - a for a, b in zip(points, points[1:]))))
     sizes["SPL"] = values["SIZE_SPL"]
     expected = {"SPL": 48 * 1024, "UBOOT_ITB": 320 * 1024,
-                "DTB": 64 * 1024, "RADIO": 1792 * 1024,
-                "KERNEL": 6464 * 1024, "ROOTFS": 6144 * 1024,
-                "PERSIST": 1544 * 1024}
+                "DTB": 64 * 1024, "RADIO": 1664 * 1024,
+                "KERNEL": 6976 * 1024, "ROOTFS": 6784 * 1024,
+                "PERSIST": 520 * 1024}
     if sizes != expected or values["SLOT_SPL"] != 0x2000:
         raise ValueError("compact flash partition capacities differ from contract")
     if values["SLOT_UBOOT_ITB"] - (values["SLOT_SPL"] + sizes["SPL"]) != 0:
         raise ValueError("SPL and FIT must be contiguous without alignment padding")
-    if values["FLASH_SIZE"] != 0x1000000 or values["SLOT_KERNEL"] != 0x3B0000 or values["SLOT_KERNEL"] % 0x10000:
+    if values["FLASH_SIZE"] != 0x1000000 or values["SLOT_KERNEL"] != 0x290000 or values["SLOT_KERNEL"] % 0x10000:
         raise ValueError("Linux XIP must be 4 MiB aligned within 16 MiB flash")
     return values, sizes
 

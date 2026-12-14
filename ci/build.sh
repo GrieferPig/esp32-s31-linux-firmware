@@ -17,7 +17,7 @@ args=(OUT_ROOT="$PRODUCER_OUT" CACHE_DIR="$root/work/cache"
       JOBS="${JOBS:-4}" IDF_ROOT="$IDF_TOOLS_PATH"
       IDF_EXPORT="$IDF_PATH/export.sh" ESP_TOOLS="$ESP_TOOLS"
       TOOLCHAIN_PREFIX="$LINUX_TOOLCHAIN")
-make -C "$root" "${args[@]}" radio-linux-payload lp-firmware
+make -C "$root" "${args[@]}" radio-linux-split-payload lp-firmware
 # Binman must see the distribution's libfdt/elftools, independently of IDF's venv.
 make -C "$root" "${args[@]}" HOST_PYTHON=/usr/bin/python3 \
   UBOOT_PYTHONPATH=/usr/lib/python3/dist-packages uboot
@@ -35,12 +35,12 @@ python3 tools/build/firmware_package.py provenance \
   --radio-compiler "$ESP_TOOLS/bin/riscv32-esp-elf-gcc" \
   --lp-compiler "$ESP_TOOLS/bin/riscv32-esp-elf-gcc" \
   --boot-compiler "$LINUX_TOOLCHAIN/bin/riscv32-esp-linux-musl-gcc" |
-  python3 tools/build/firmware_package.py create \
+  python3 tools/build/firmware_package.py create --schema 2 \
     --root "$root" --output "$PRODUCER_OUT" \
     --provenance - --archive dist/s31-firmware-inputs.tar \
     > dist/firmware-inputs.json
 archive_sha="$(sha256sum dist/s31-firmware-inputs.tar | cut -d ' ' -f 1)"
-python3 tools/build/firmware_package.py verify \
+python3 tools/build/firmware_package.py verify --schema 2 \
   --root "$root" --archive dist/s31-firmware-inputs.tar --sha256 "$archive_sha" \
   > work/verification.json
 

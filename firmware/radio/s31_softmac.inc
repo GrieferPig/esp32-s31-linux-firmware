@@ -94,7 +94,10 @@ extern void ic_set_ac_param(unsigned, unsigned, unsigned, unsigned, unsigned);
 static uint32_t s31_sm_ba_mask;
 extern void hal_crypto_set_key_entry(int, const void *, int, const void *);
 extern void hal_crypto_enable(unsigned, unsigned, unsigned, unsigned);
+#include "s31_softmac_tkip.h"
 static uint32_t s31_sm_key_mask, s31_sm_key_hw_mask, s31_sm_tx_key_mask;
+static uint8_t s31_sm_tkip_token[S31_SOFTMAC_GTK_SLOTS];
+static uint32_t s31_sm_tkip_mask;
 static uint8_t s31_sm_tx_key_token;
 static uint8_t s31_sm_key_ta[5][6], s31_sm_key_id[5];
 static volatile uint32_t *s31_sm_key_valid(void)
@@ -110,6 +113,10 @@ static void s31_sm_key_remove(unsigned int slot)
 	for (i = 0; i < 10; i++) entry[i] = 0;
 	s31_sm_key_mask &= ~(1U << slot);
 	s31_sm_key_hw_mask &= ~(1U << slot);
+	if (slot < S31_SOFTMAC_GTK_SLOTS) {
+		s31_sm_tkip_token[slot] = 0;
+		s31_sm_tkip_mask &= ~(1U << slot);
+	}
 	s31_sm_tx_key_mask &= ~(1U << slot);
 	if (slot == 4) s31_sm_tx_key_token = 0;
 	memset(s31_sm_key_ta[slot], 0, 6);
@@ -420,14 +427,15 @@ static void s31_sm_tx_done(void *eb)
 	}
 }
 static void s31_sm_rx_frame(const wifi_promiscuous_pkt_t *packet,
-                             const uint8_t *frame, wifi_promiscuous_pkt_type_t type)
+                             const uint8_t *frame, unsigned int capacity,
+                             wifi_promiscuous_pkt_type_t type)
 {
 	unsigned int sig_len = packet->rx_ctrl.sig_len;
 
 	unsigned int len = sig_len >= 4 ? sig_len - 4 : 0;
 	unsigned int rate = packet->rx_ctrl.rate;
 	int rate_index = -1;
-	uint8_t encoding = 0, phy_flags = 0;
+	uint8_t encoding = 0, phy_flags = 0, tkip_token = 0;
 	uint16_t fc = 0;
 
 	if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
@@ -481,9 +489,18 @@ static void s31_sm_rx_frame(const wifi_promiscuous_pkt_t *packet,
   unsigned int slot;
   if ((fc & 0x0300) == 0x0300) return; /* No four-address mode. */
   if ((fc & 0x0080) && (fc & 0x8000)) hdr += 4;
-  if (len < hdr + 8 + 8 || !(frame[hdr + 3] & 0x20)) return;
+  if (len < hdr + 8 + 8 || capacity < hdr + 8 || !(frame[hdr + 3] & 0x20)) return;
   slot = frame[4] & 1 ? frame[hdr + 3] >> 6 : 4;
-  if ((s31_sm_key_hw_mask & (1U << slot))) {
+  if (slot < S31_SOFTMAC_GTK_SLOTS && s31_sm_tkip_token[slot]) {
+   if (!(*s31_sm_key_valid() & (1U << slot))) return;
+   len = s31_sm_tkip_rx_len(frame, capacity, sig_len, packet->rx_ctrl.dump_len,
+			  packet->rx_ctrl.rx_state, packet->rx_ctrl.rxend_state,
+			  packet->rx_ctrl.rxmatch0, s31_sm_key_id[slot],
+			  s31_sm_key_ta[slot]);
+   if (!len) return;
+   tkip_token = s31_sm_tkip_token[slot];
+   phy_flags |= S31_SOFTMAC_RX_TKIP_VALID;
+  } else if (s31_sm_key_hw_mask & (1U << slot)) {
    if (packet->rx_ctrl.rxend_state || !packet->rx_ctrl.rxmatch0 ||
        packet->rx_ctrl.dump_len + 4U != sig_len ||
        s31_sm_key_id[slot] != frame[hdr + 3] >> 6 ||
@@ -493,12 +510,15 @@ static void s31_sm_rx_frame(const wifi_promiscuous_pkt_t *packet,
    phy_flags |= S31_SOFTMAC_RX_CCMP_VALID;
   }
  }
+ /* Do not admit a shortened protected DMA payload whose owner was retired. */
+ if (len > capacity) return;
  /* Valid management frames only; data packets do not enter the PM adapter. */
  if ((fc & 0x00fc) == 0x0080 && len >= 36)
   s31_sm_coex_beacon(frame);
  {
   const struct s31_softmac_rx_view view = {
-   .header = { .rate_index = rate_index, .encoding = encoding, .flags = phy_flags },
+   .header = { .rate_index = rate_index, .encoding = encoding, .flags = phy_flags,
+	       .reserved = tkip_token },
    .frame = frame,
   };
   s31_radio_wifi_receive_aux(S31_WIFI_IF_SOFTMAC_VIEW, (const void *)&view,
@@ -511,7 +531,9 @@ static void s31_sm_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
  if (type == WIFI_PKT_CTRL) {
   return; /* native hardware owns BA; never forward a duplicate completion */
  }
- s31_sm_rx_frame(packet, packet->payload, type);
+ /* The SDK sniffer callback owns the allocated frame. Exact descriptor
+  * capacity is additionally available on the direct single-buffer path. */
+ s31_sm_rx_frame(packet, packet->payload, S31_SOFTMAC_FRAME_MAX, type);
 }
 /* Pinned pp_wdev_funcs+484 callback: EB->descriptor->64-byte RX metadata.
  * ROM retains EB and DMA buffer ownership. Consume only synchronously under
@@ -590,9 +612,15 @@ static void s31_sm_data_direct(void *last, unsigned count, unsigned state)
  need = ctrl.sig_len - 4;
  if (s31_sm_key_hw_mask && !ctrl.rx_state && !ctrl.rxend_state &&
      ctrl.dump_len + 4U == ctrl.sig_len) need -= 8;
+ /* TKIP removes a four-byte ICV. Check its exact slot, frame geometry
+  * and bounds within s31_sm_rx_frame before publishing. */
+ if (s31_sm_tkip_mask && (fc & 0x400c) == 0x4008 && (buf[off + 12] & 1) && !ctrl.rxend_state &&
+     ctrl.dump_len == ctrl.sig_len && need >= S31_SM_TKIP_ICV)
+  need -= S31_SM_TKIP_ICV;
  if (need > bytes - off - 8) { goto fallback; }
 
- s31_sm_rx_frame((const void *)&ctrl, buf + off + 8, (fc & 12) ? WIFI_PKT_DATA : WIFI_PKT_MGMT);
+ s31_sm_rx_frame((const void *)&ctrl, buf + off + 8, bytes - off - 8,
+		  (fc & 12) ? WIFI_PKT_DATA : WIFI_PKT_MGMT);
  return;
 fallback:
  if (s31_sm_data_saved) s31_sm_data_saved(last, count, state);
@@ -1072,17 +1100,21 @@ static int s31_sm_rx_key(const struct s31_wifi_control *request)
 	unsigned int slot = request->field;
 	uint32_t key[4];
 	unsigned int i;
+	unsigned int irq = 0;
+	bool tkip = request->total & S31_SOFTMAC_KEY_RX_TKIP;
+	bool tkip_mutation;
 	/* Private net80211 cipher numbering, NOT public wifi_cipher_type_t.
      * IDF esp_nan_supplicant.c defines NAN_PASN_WIFI_ALG_CCMP=3. */
  uint8_t info[9] = {0, 3, 0};
 	if (!s31_sm_active) return ESP_ERR_INVALID_STATE;
 	if (slot > 4 || (request->operation != S31_WIFI_SOFTMAC_RX_KEY_ADD &&
 	    request->operation != S31_WIFI_SOFTMAC_RX_KEY_DEL)) return ESP_ERR_INVALID_ARG;
-	if (request->offset > 3 || request->length != 16 || request->total > 3 ||
+	if (tkip ? !s31_sm_tkip_key_request(request) :
+	    (request->offset > 3 || request->length != 16 || request->total > 3 ||
 	    ((request->total & S31_SOFTMAC_KEY_TX_CCMP) &&
 	     (slot != 4 || !(request->total & S31_SOFTMAC_KEY_RX_CCMP) ||
 	      !request->beacon_interval || request->beacon_interval > 255 ||
-	      !(request->beacon_interval & S31_SOFTMAC_TX_MAC_CCMP))) || (request->mac[0] & 1))
+	      !(request->beacon_interval & S31_SOFTMAC_TX_MAC_CCMP))) || (request->mac[0] & 1)))
 		return ESP_ERR_INVALID_ARG;
 	g_osi_funcs_p->_mutex_lock(g_wifi_global_lock);
 	/* A submitted MAC frame may still read its key at hardware enable.
@@ -1092,17 +1124,46 @@ static int s31_sm_rx_key(const struct s31_wifi_control *request)
 		g_osi_funcs_p->_mutex_unlock(g_wifi_global_lock);
 		return ESP_ERR_INVALID_STATE;
 	}
+	/* Refuse to overwrite keys installed by a different native owner. */
+	if (request->operation == S31_WIFI_SOFTMAC_RX_KEY_ADD &&
+	    (*s31_sm_key_valid() & ~s31_sm_key_mask)) {
+		g_osi_funcs_p->_mutex_unlock(g_wifi_global_lock);
+		return ESP_ERR_INVALID_STATE;
+	}
+	tkip_mutation = tkip || (slot < S31_SOFTMAC_GTK_SLOTS && s31_sm_tkip_token[slot]);
+	if (tkip_mutation)
+		irq = g_osi_funcs_p->_wifi_int_disable(g_intr_lock_mux);
 	if (request->operation == S31_WIFI_SOFTMAC_RX_KEY_ADD) {
-		/* Refuse to overwrite keys installed by a different native owner. */
-		if (*s31_sm_key_valid() & ~s31_sm_key_mask) {
-			g_osi_funcs_p->_mutex_unlock(g_wifi_global_lock);
-			return ESP_ERR_INVALID_STATE;
-		}
 		info[2] = request->offset;
 		memcpy(info + 3, request->mac, 6);
 		memcpy(key, request->data, sizeof(key));
+		if (tkip) {
+			volatile uint32_t *entry = (volatile uint32_t *)(0x20105800U + slot * 40);
+
+			/* Native hal_crypto_set_key_entry publishes VALID before its
+			 * final copy. Retire and fill the temporal key first so no
+			 * lookup can see a valid selector with half a new key.
+			 * Never give the native owner either Linux Michael key. */
+			s31_sm_key_remove(slot);
+			__asm__ __volatile__("fence iorw, iorw" ::: "memory");
+			for (i = 0; i < 4; i++) entry[2 + i] = key[i];
+			__asm__ __volatile__("fence iorw, iorw" ::: "memory");
+			info[1] = S31_SM_TKIP_ALG;
+		} else if (tkip_mutation) {
+			s31_sm_key_remove(slot);
+		}
 		hal_crypto_set_key_entry(slot, key, sizeof(key), info);
 		for (i = 0; i < 4; i++) ((volatile uint32_t *)key)[i] = 0;
+		if (tkip && !(*s31_sm_key_valid() & (1U << slot))) {
+			s31_sm_key_remove(slot);
+			g_osi_funcs_p->_wifi_int_restore(g_intr_lock_mux, irq);
+			g_osi_funcs_p->_mutex_unlock(g_wifi_global_lock);
+			return ESP_ERR_INVALID_STATE;
+		}
+		if (tkip) {
+			s31_sm_tkip_token[slot] = request->beacon_interval;
+			s31_sm_tkip_mask |= 1U << slot;
+		}
 		s31_sm_key_mask |= 1U << slot;
 		memcpy(s31_sm_key_ta[slot], request->mac, 6);
   s31_sm_key_id[slot] = request->offset;
@@ -1123,6 +1184,8 @@ static int s31_sm_rx_key(const struct s31_wifi_control *request)
 	} else {
 		*s31_sm_rx_crypto_reg() = 0;
 	}
+	if (tkip_mutation)
+		g_osi_funcs_p->_wifi_int_restore(g_intr_lock_mux, irq);
 	g_osi_funcs_p->_mutex_unlock(g_wifi_global_lock);
 
 	return 0;

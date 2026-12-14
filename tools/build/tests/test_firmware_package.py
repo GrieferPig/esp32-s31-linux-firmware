@@ -11,6 +11,46 @@ import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.build import firmware_package as fw
+from tools.build.radio_imports import render
+from tools.build.radio_split_roots import CONTROLLERS, ROOTS, reachable_roots
+
+
+def split_test_elf():
+    """Small RISC-V header/section/symbol fixture, never executable firmware."""
+    names = bytearray(b'\0')
+    section_names = bytearray(b'\0')
+    symbols = bytearray(16)
+    content = bytearray(52)
+    descriptors = [(0,) * 10]
+
+    def section(name, kind, flags, payload, link=0, info=0, entsize=0):
+        index = len(section_names)
+        section_names.extend(name.encode() + b'\0')
+        offset = (len(content) + 3) & ~3
+        content.extend(b'\0' * (offset - len(content)))
+        content.extend(payload)
+        descriptors.append((index, kind, flags, 0, offset, len(payload), link, info, 4, entsize))
+
+    roles = reachable_roots(ROOTS, CONTROLLERS)
+    for i, (role, roots) in enumerate(roles.items(), 1):
+        section('.text.' + role, 1, 6, b'\x13\0\0\0')
+        for root in roots:
+            symbols.extend(struct.pack('<IIIBBH', len(names), 0, 4, 0x12, 0, i))
+            names.extend(root.encode() + b'\0')
+    symbols.extend(struct.pack('<IIIBBH', len(names), 0, 0, 0x10, 0, 0))
+    names.extend(b'kernel_adapter\0')
+    section('.symtab', 2, 0, symbols, link=6, info=1, entsize=16)
+    section('.strtab', 3, 0, names)
+    # The section name is itself part of this last table.
+    section('.shstrtab', 3, 0, section_names)
+    shoff = (len(content) + 3) & ~3
+    content.extend(b'\0' * (shoff - len(content)))
+    content[:7] = b'\x7fELF\x01\x01\x01'
+    struct.pack_into('<HHIIIIIHHHHHH', content, 16, 1, 243, 1, 0, 0, shoff,
+                     2, 52, 0, 0, 40, len(descriptors), len(descriptors) - 1)
+    for hdr in descriptors:
+        content.extend(struct.pack('<10I', *hdr))
+    return bytes(content)
 
 
 class PackageTest(unittest.TestCase):
@@ -209,6 +249,93 @@ class PackageTest(unittest.TestCase):
         self.assertNotIn('radio.bin', '\n'.join(fw.MEMBERS))
         self.assertNotIn('kernel', self.manifest['contract'])
         self.assertEqual(self.manifest['input_id'], self.verify()[0]['input_id'])
+
+
+class SplitPackageTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3])
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.root, self.out = self.base / 'src', self.base / 'out'
+        self.archive = self.base / 'split.tar'
+        for name in fw.SPLIT_INTERFACES + fw.NOTICES:
+            p = self.root / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(name.encode())
+        for name in fw.SPLIT_ARTIFACTS.values():
+            p = self.out / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(name.encode())
+        imports = 'firmware/radio/linux-radio-linked-imports.txt'
+        (self.root / imports).write_text('kernel_adapter\n')
+        (self.out / fw.SPLIT_ELF).write_bytes(split_test_elf())
+        (self.out / 'radio/linux-radio-linked-imports.txt').write_bytes((self.root / imports).read_bytes())
+        self.asm = self.out / fw.SPLIT_INPUTS['generated/esp32s31-radio-imports.S']
+        self.asm.write_text(render(['kernel_adapter'], Path(fw.SPLIT_ELF), {'kernel_adapter'}))
+        self.syms = self.out / fw.SPLIT_INPUTS['generated/radio-kernel-symbols.txt']
+        self.syms.write_text('__s31_csum_copy\nkernel_adapter\nskb_copy_and_csum_bits\ntry_wait_for_completion\n')
+        self.provenance = dict(sources={key: dict(commit='a'*40, tree='b'*40, dirty=False,
+                                                  diff_sha256='c'*64, untracked_sha256='d'*64)
+                                        for key in ('project', 'esp-idf', 'linux', 'u-boot', 'opensbi')},
+                               toolchains={k: 'e'*64 for k in ('radio', 'boot', 'lp')},
+                               license_mode='engineering-only')
+        self.header = self.out / 'idf-radio/config/sdkconfig.h'
+        self.header.parent.mkdir(parents=True)
+        self.header.write_text('#define CONFIG_IDF_TARGET_ESP32S31 1\n')
+        (self.out / 'radio/.s31-build-config').write_bytes(fw.canonical({
+            'revision': 'a'*40, 'toolchain': {'sha256': 'e'*64},
+            'files': {str(self.header.resolve()): fw.sha(self.header.read_bytes())},
+        }))
+        fw.record_split(self.out)
+
+    def create(self):
+        return fw.create(self.root, self.out, self.archive, self.provenance, schema=2)
+
+    def test_roundtrip_and_explicit_schema(self):
+        manifest = self.create()
+        data = self.archive.read_bytes()
+        self.create()
+        self.assertEqual(self.archive.read_bytes(), data)
+        with self.assertRaises(ValueError):
+            fw.verify(self.archive, self.root, fw.sha(data))
+        dest = self.base / 'consumer'
+        fw.unpack(self.archive, self.root, fw.sha(data), dest, schema=2)
+        self.assertEqual(fw.verify(self.archive, self.root, fw.sha(data), schema=2)[0], manifest)
+        self.assertEqual((dest / fw.SPLIT_ELF).read_bytes(), split_test_elf())
+        self.assertEqual((dest / 'generated/esp32s31-radio-imports.S').read_bytes(),
+                         self.asm.read_bytes())
+        self.assertTrue((dest / 'source/tools/build/radio_split_image.py').is_file())
+        self.assertFalse((dest / 'radio/linux_radio.localized.o').exists())
+        self.assertFalse((dest / 'images/radio.bin').exists())
+
+    def test_stale_radio_stamp_and_provenance_rejected(self):
+        self.header.write_text('stale')
+        with self.assertRaisesRegex(ValueError, 'compile stamp'):
+            fw.record_split(self.out)
+        self.provenance['toolchains']['radio'] = '9'*64
+        with self.assertRaisesRegex(ValueError, 'SDK/toolchain'):
+            self.create()
+
+    def test_stale_profile_and_forged_generated_imports_rejected(self):
+        self.asm.write_text('stale assembly')
+        with self.assertRaisesRegex(ValueError, 'record'):
+            self.create()
+        fw.record_split(self.out)
+        with self.assertRaisesRegex(ValueError, 'import table'):
+            self.create()
+
+    def test_falsely_regenerated_kernel_flags_rejected(self):
+        self.syms.write_text('other_symbol\n')
+        fw.record_split(self.out)
+        with self.assertRaisesRegex(ValueError, 'whitelist'):
+            self.create()
+
+    def test_wrong_roles_rejected(self):
+        path = self.out / fw.SPLIT_ELF
+        path.write_bytes(path.read_bytes().replace(b'esp_wifi_init', b'bad_wifi_init'))
+        fw.record_split(self.out)
+        with self.assertRaisesRegex(ValueError, 'independent radio roles'):
+            self.create()
 
 
 if __name__ == '__main__': unittest.main()

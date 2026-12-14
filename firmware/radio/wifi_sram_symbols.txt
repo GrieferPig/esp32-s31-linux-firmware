@@ -482,12 +482,6 @@ r_bt_clk_add2
 r_bt_clk_add3
 r_bt_clk_diff
 r_bt_clk_sub
-r_bt_time_add
-r_bt_time_add_hus
-r_bt_time_sub
-r_bt_time_sub_hus
-r_bt_time_inc
-r_bt_time_dec
 r_olc_slot_phase_align_hi
 r_olc_util_get_mapping_olc_time
 r_olc_hal_get_local_coarse_drift

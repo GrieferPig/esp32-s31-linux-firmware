@@ -2,7 +2,7 @@
 # 64-byte-aligned NOR XIP address 0x4000e400.  Only writable state lives in
 # coherent HP SRAM, leaving the retired loader area available to the radio.
 FW_TEXT_START ?= 0x4000e400
-FW_RW_START ?= 0x2F00F000
+FW_RW_START ?= 0x2F000000
 OPENSBI_MAX_SIZE ?= 262144
 
 OPENSBI_FW_DYNAMIC_BIN := $(OPENSBI_OUT)/platform/generic/firmware/fw_dynamic.bin

@@ -97,7 +97,7 @@ def fit_payload(data, props, totalsize, name):
     return offset, span(data, offset, size)
 
 
-def check(elf, raw, fit=None, flash=None, text_base=0x4000e400, rw_base=0x2f00f000,
+def check(elf, raw, fit=None, flash=None, text_base=0x4000e400, rw_base=0x2f000000,
           fit_base=0x4000e000, fit_offset=0xe000):
     entry, sections, symbols = elf_layout(elf)
     first = min(s['lma'] for s in sections)
@@ -130,9 +130,9 @@ def check(elf, raw, fit=None, flash=None, text_base=0x4000e400, rw_base=0x2f00f0
         # The matched S31 platform fixes two harts and 4-KiB stacks. The
         # radio uses SBI function 6 to exclude this full dynamic footprint.
         footprint = symbols['_fw_end'] + 2 * 4096 + heap
-        require(footprint <= 0x2f030000, 'OpenSBI stacks/heap overlap the fixed radio arena')
+        require(footprint <= 0x2f00d000, 'OpenSBI stacks/heap overlap Linux DMA descriptors')
         result.update(fit_data_offset=hex(offset), heap_bytes=heap,
-                      complete_rw_end=hex(footprint), low_radio_heap_start=hex(max(0x2f018000, footprint)))
+                      complete_rw_end=hex(footprint), low_radio_heap_start=hex(footprint))
         if flash is not None:
             require(span(flash, fit_offset, len(fit)) == fit, 'merged flash contains a different FIT')
             result['flash_fit_offset'] = hex(fit_offset)

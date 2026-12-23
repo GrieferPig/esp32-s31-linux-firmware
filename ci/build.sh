@@ -22,12 +22,13 @@ make -C "$root" "${args[@]}" radio-linux-payload lp-firmware
 make -C "$root" "${args[@]}" HOST_PYTHON=/usr/bin/python3 \
   UBOOT_PYTHONPATH=/usr/lib/python3/dist-packages uboot
 make -C "$root" "${args[@]}" HOST_PYTHON=/usr/bin/python3 \
-  UBOOT_PYTHONPATH=/usr/lib/python3/dist-packages p4-uboot
+  UBOOT_PYTHONPATH=/usr/lib/python3/dist-packages p4-uboot-all
 
 mkdir -p dist
+p4_components="spl-p4-uart.bin uboot-p4-uart.bin spl-p4-usb.bin uboot-p4-usb.bin"
 tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  -cf dist/p4-firmware-inputs.tar -C "$PRODUCER_OUT/images" spl-p4-200.bin uboot-p4.bin
-for component in spl-p4-200.bin uboot-p4.bin; do
+  -cf dist/p4-firmware-inputs.tar -C "$PRODUCER_OUT/images" $p4_components
+for component in $p4_components; do
   tar -xOf dist/p4-firmware-inputs.tar "$component" | cmp "$PRODUCER_OUT/images/$component" -
 done
 python3 tools/build/firmware_package.py provenance \

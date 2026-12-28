@@ -27,6 +27,7 @@ ROOTS = {
     ),
     'wpan': (
         's31_radio_wpan_feature_control_task',
+        'esp_ieee802154_transmit',
     ),
 }
 

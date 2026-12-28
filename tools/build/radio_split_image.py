@@ -33,6 +33,9 @@ WINDOWS = {
     'bt': (0xbe220000, 0xbe380000),
     'wpan': (0xbe380000, 0xbe400000),
 }
+# ZB MAC DMA writes raw addresses and requires identity-mapped HP SRAM.
+WPAN_RAM_BASE = 0x2f07b000
+WPAN_RAM_SIZE = 0x1000
 SEGMENTS = ('text', 'rodata', 'iram', 'data', 'bss')
 CRC_OFF = 16
 HEADER = struct.Struct('<4s8I32s')
@@ -89,11 +92,12 @@ def link_layout(plan, image, iram, ram):
     groups['common', 'data'].extend(('.xip_import_slots', '.xip_vectors'))
     script = ['SECTIONS {', f'  next_iram = {WIFI_IRAM_BASE};', f'  next_ram = {ram};']
     for role, (lo, hi) in WINDOWS.items():
+        ram_base = str(WPAN_RAM_BASE) if role == 'wpan' else 'ALIGN(next_ram, 16)'
         addresses = {
             'text': str(lo),
             'rodata': f'ALIGN(end_{role}_text, {PAGE})',
             'iram': 'ALIGN(next_iram, 16)',
-            'data': 'ALIGN(next_ram, 16)',
+            'data': ram_base,
             'bss': f'ALIGN(end_{role}_data, 16)',
         }
         for kind in SEGMENTS:
@@ -103,7 +107,11 @@ def link_layout(plan, image, iram, ram):
             script += [f'  .{name} {addresses[kind]}{noload} : {{',
                        f'    begin_{name} = .;', patterns, f'    end_{name} = .;', '  }']
         script += [f'  ASSERT(end_{role}_rodata <= {hi}, "{role} XIP range overflow")',
-                   f'  next_iram = end_{role}_iram;', f'  next_ram = end_{role}_bss;']
+                   f'  next_iram = end_{role}_iram;']
+        if role == 'wpan':
+            script.append(f'  ASSERT(end_wpan_bss <= {WPAN_RAM_BASE + WPAN_RAM_SIZE}, "wpan SRAM overflow")')
+        else:
+            script.append(f'  next_ram = end_{role}_bss;')
     script += [
         f'  ASSERT(next_iram <= {WIFI_IRAM_BASE + WIFI_IRAM_CAPACITY}, "radio IRAM overflow")',
         f'  ASSERT(next_ram <= {ram + RAM_SIZE}, "radio RAM arena overflow")',

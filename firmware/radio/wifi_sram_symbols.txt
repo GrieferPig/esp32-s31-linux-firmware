@@ -555,3 +555,49 @@ s31_rtos_softmac_tx_copy
 # Complete the bounded TX scope alongside its already-resident send path.
 
 s31_radio_coex_start
+# Hot IEEE 802.15.4 TX/RX/ISR path (fits in unused IRAM tail)
+ieee802154_isr
+esp_ieee802154_transmit
+ieee802154_transmit
+ieee802154_pib_update
+ieee802154_rx_frame_info_update
+ieee802154_set_txrx_pti
+ieee802154_etm_channel_clear
+coex_ieee802154_pti_get
+s31_wpan_rx_done
+s31_wpan_tx_done
+s31_wpan_tx_failed
+s31_wpan_tx_event
+ieee802154_receive_handle_done
+ieee802154_timer0_stop
+ieee802154_timer1_stop
+esp_coex_ieee802154_txrx_pti_set
+hal_set_IEEE802154_TXRX_pti
+ieee802154_inner_transmit_done
+ieee802154_inner_transmit_failed
+ieee802154_inner_receive_done
+ieee802154_sec_clear
+ieee802154_frame_is_ack_required
+ieee802154_enter_critical
+ieee802154_exit_critical
+# Secondary hot WPAN TX/RX/ISR callees (eliminates remaining XIP bounces)
+tx_init
+stop_current_operation
+stop_rx
+event_end_process
+set_next_rx_buffer
+ieee802154_pib_get_rx_when_idle
+ieee802154_frame_get_type
+ieee802154_receive_done
+coex_pti_get
+ieee802154_channel_to_freq
+ieee802154_pib_get_power
+ieee802154_txpower_convert
+ieee802154_receive
+ieee802154_pib_is_pending
+esp_ieee802154_receive_handle_done
+ieee802154_frame_get_version
+ieee802154_timer0_fire_at_with_callback
+ieee802154_timer0_fire_at
+esp_coex_ieee802154_ack_pti_set
+hal_set_IEEE802154_ACK_pti

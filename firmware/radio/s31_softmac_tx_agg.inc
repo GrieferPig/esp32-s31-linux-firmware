@@ -17,13 +17,18 @@ static uint8_t *s31_sm_tx_peer;
 static uint8_t s31_sm_tx_ap[6], s31_sm_tx_mcs, s31_sm_tx_limit;
 static bool s31_sm_tx_ba, s31_sm_tx_he;
 /* A bitmap avoids padding another byte into every eight-byte flight slot. */
-static uint64_t s31_sm_tx_agg_flights;
+static uint32_t s31_sm_tx_agg_flights[2];
 
 static bool s31_sm_tx_agg_inflight(void)
 {
-	unsigned i;
-	for (i = 0; i < S31_SOFTMAC_PENDING; i++)
-		if (s31_sm_flights[i].eb && (s31_sm_tx_agg_flights & (UINT64_C(1) << i))) return true;
+	/* Only the submission owner changes the aggregate tag. Completion
+	 * clears the live bit before the owner can reuse that slot. */
+	for (unsigned int w = 0; w < 2; w++) {
+		uint32_t active = __atomic_load_n(&s31_sm_flight_mask[w], __ATOMIC_ACQUIRE);
+
+		if (active & s31_sm_tx_agg_flights[w])
+			return true;
+	}
 	return false;
 }
 

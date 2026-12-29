@@ -835,10 +835,12 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 		(ht ? rc11NSchedTbl[8 - header.rate_index] : ic_get_default_sched())));
 	if (ampdu) s31_sm_tx_agg_prepare(eb, len, hdrlen);
 	s31_sm_flights[i] = (struct s31_sm_flight) { .eb = eb, .cookie = header.cookie };
-	s31_sm_flight_bit_set(i);
 	s31_sm_key_pin_update(i, mac_ccmp);
-	if (ampdu) s31_sm_tx_agg_flights |= UINT64_C(1) << i;
-	else s31_sm_tx_agg_flights &= ~(UINT64_C(1) << i);
+	if (ampdu)
+		s31_sm_tx_agg_flights[i >> 5] |= 1U << (i & 31);
+	else
+		s31_sm_tx_agg_flights[i >> 5] &= ~(1U << (i & 31));
+	s31_sm_flight_bit_set(i);
 
 	rc = s31_sm_pp_submit(eb, 1);
 	/* Only 1 establishes rejection/recycle. A tagged notification failure
@@ -892,7 +894,7 @@ static __attribute__((noinline)) int s31_sm_tx_drain_in_pp(void *unused)
 	pp_stop_sw_txq();
 	lmac_stop_hw_txq();
 	s31_sm_key_pins_reset();
-	s31_sm_tx_agg_flights = 0;
+	memset(s31_sm_tx_agg_flights, 0, sizeof(s31_sm_tx_agg_flights));
 	for (i = 0; i < n; i++)
 		s31_sm_report(cancelled[i], false, 0, 1);
 	if (n) s31_rtos_tx_flight_return();
@@ -915,7 +917,7 @@ static __attribute__((noinline)) int s31_sm_stopped_notifications_in_pp(void *un
 	 * completion notifications. Never clear a coalescing count while a TX
 	 * producer or an older queued token could still consume that count. */
 	if (s31_sm_active || s31_wifi_start_requested || s31_sm_stop_pending ||
-	    s31_sm_key_pins_any() || s31_sm_tx_agg_flights)
+	    s31_sm_key_pins_any() || s31_sm_tx_agg_flights[0] || s31_sm_tx_agg_flights[1])
 		return ESP_ERR_INVALID_STATE;
 	for (i = 0; i < S31_SOFTMAC_PENDING; i++)
 		if (s31_sm_flights[i].eb) return ESP_ERR_INVALID_STATE;
@@ -998,7 +1000,7 @@ static int s31_sm_stop(void)
 		__atomic_store_n(&s31_sm_flight_mask[1], 0, __ATOMIC_RELEASE);
 		s31_sm_key_pins_reset();
 		s31_sm_tx_peer = NULL;
-		s31_sm_tx_agg_flights = 0;
+		memset(s31_sm_tx_agg_flights, 0, sizeof(s31_sm_tx_agg_flights));
 		s31_sm_tx_ba = false;
 		s31_sm_tx_he = false;
 		memset(s31_sm_tx_ap, 0, sizeof(s31_sm_tx_ap));

@@ -322,7 +322,7 @@ s31_sm_pp_submit
 s31_sm_rx
 s31_sm_rx_direct
 s31_sm_rx_frame
-s31_sm_stop
+# SoftMAC stop runs on the cache-on control task. Keep PP callees separate.
 s31_sm_tx_agg_inflight
 s31_sm_tx_ba_control
 s31_sm_tx_done

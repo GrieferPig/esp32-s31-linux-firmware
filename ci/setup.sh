@@ -30,7 +30,8 @@ if [[ ! -d "$IDF_PATH/.git" ]]; then
 fi
 git -C "$IDF_PATH" fetch --depth 1 origin "$ESP_IDF_REF"
 git -C "$IDF_PATH" checkout --detach FETCH_HEAD
-git -C "$IDF_PATH" submodule update --init --recursive --depth 1
+mapfile -t idf_submodules < <(grep -v -E '^[[:space:]]*(#|$)' "$root/configs/esp-idf-s31-submodules.txt")
+git -C "$IDF_PATH" submodule update --init --recursive --depth 1 -- "${idf_submodules[@]}"
 "$IDF_PATH/install.sh" esp32s31
 
 make -C "$root" OUT_ROOT="$root/work/producer" \

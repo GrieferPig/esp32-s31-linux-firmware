@@ -1,0 +1,12 @@
+# ESP-IDF submodules required for ESP32-S31 radio and LP firmware builds.
+# Keep this list deterministic so clean checkouts do not fetch unrelated
+# chip submodules (e.g. lib_esp32h2) whose upstream refs may be pruned.
+components/bootloader/subproject/components/micro-ecc/micro-ecc
+components/bt/controller/lib_esp32s31/esp32s31-bt-lib
+components/bt/host/nimble/nimble
+components/esp_coex/lib
+components/esp_phy/lib
+components/esp_wifi/lib
+components/heap/tlsf
+components/lwip/lwip
+components/mbedtls/mbedtls

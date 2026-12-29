@@ -5,7 +5,7 @@ idf-check:
 	@test -f "$(IDF_EXPORT)" || { echo "ESP-IDF export.sh missing; set IDF_EXPORT in local.mk" >&2; exit 1; }
 	python3 $(ROOT)/tools/checks/versions.py --idf "$(dir $(IDF_EXPORT))" $(if $(filter 1,$(S31_ALLOW_UNPINNED)),--allow-unpinned)
 radio-idf-deps: idf-check | $(GENERATED_DIR)
-	bash -c 'source "$(IDF_EXPORT)" >/dev/null && python3 "$(ROOT)/tools/build/configure.py" idf --source "$(RADIO_IDF_DEPS_DIR)" --output "$(RADIO_IDF_BUILD)" --jobs "$(JOBS)" --link-list "$(ROOT)/firmware/radio/boot_link.txt"'
+	bash -c 'source "$(IDF_EXPORT)" >/dev/null && IDF_SKIP_CHECK_SUBMODULES=1 python3 "$(ROOT)/tools/build/configure.py" idf --source "$(RADIO_IDF_DEPS_DIR)" --output "$(RADIO_IDF_BUILD)" --jobs "$(JOBS)" --link-list "$(ROOT)/firmware/radio/boot_link.txt"'
 radio-linux-payload: radio-idf-deps | $(RADIO_OUT) $(GENERATED_DIR)
 	$(MAKE) -C $(RADIO_OUT) -f $(ROOT)/firmware/radio/Makefile O=$(RADIO_OUT) IDF_ROOT="$(IDF_ROOT)" IDF_EXPORT="$(IDF_EXPORT)" \
 		ESP_TOOLS="$(ESP_TOOLS)" S31_ALLOW_UNPINNED="$(S31_ALLOW_UNPINNED)" \

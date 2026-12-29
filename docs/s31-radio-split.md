@@ -40,11 +40,9 @@ separately page-aligned executable and non-executable read-only extents.
 The remaining bytes are initialization templates to copy into RAM, not
 additional Flash code to map executable.
 
-The split keeps the producer's measured SRAM placement list, including the
-Bluetooth routines in that list. It does not claim that the WPAN interrupt
-path can run with Flash/cache disabled: the exact SDK's WPAN handler reaches
-more code and read-only data than the current executable-IRAM reservation
-can accommodate.
+The split keeps the producer's measured SRAM placement list in
+`firmware/radio/wifi_sram_symbols.txt`, covering hot Wi-Fi, Bluetooth, and
+WPAN TX/RX/ACK/ISR routines within the executable-IRAM reservation.
 
 The little-endian header starts with `S31P`, format version, role (common,
 Wi-Fi, Bluetooth, 802.15.4, in that order), file size, header CRC32 (with

@@ -90,6 +90,7 @@ extern int lmac_stop_hw_txq(void);
  * Native ic_add_rx_ba swaps its first two arguments before this leaf helper. */
 extern void hal_agreement_add_rx_ba(unsigned, unsigned, const uint8_t *, unsigned, unsigned, unsigned);
 extern void hal_agreement_del_rx_ba(unsigned);
+extern void esp_wifi_enable_rx_stbc(int);
 extern void ic_set_ac_param(unsigned, unsigned, unsigned, unsigned, unsigned);
 static uint32_t s31_sm_ba_mask;
 extern void hal_crypto_set_key_entry(int, const void *, int, const void *);
@@ -307,7 +308,17 @@ static int s31_sm_bssid_filter(const struct s31_wifi_control *r)
 }
 #define S31_SM_CB_INDEX 15U /* Inside the observed callback table, before +0x410. */
 struct s31_sm_flight { void *eb; uint32_t cookie; };
+_Static_assert(S31_SOFTMAC_PENDING == 64U, "flight mask expects 64 slots");
 static struct s31_sm_flight s31_sm_flights[S31_SOFTMAC_PENDING];
+static uint32_t s31_sm_flight_mask[2];
+static inline __attribute__((always_inline)) void s31_sm_flight_bit_set(unsigned int slot)
+{
+	__atomic_fetch_or(&s31_sm_flight_mask[slot >> 5], 1U << (slot & 31), __ATOMIC_RELEASE);
+}
+static inline __attribute__((always_inline)) void s31_sm_flight_bit_clear(unsigned int slot)
+{
+	__atomic_fetch_and(&s31_sm_flight_mask[slot >> 5], ~(1U << (slot & 31)), __ATOMIC_RELEASE);
+}
 /* Native submission and PP completion can preempt one another on CPU0.
  * RV32's ordinary uint64_t RMW can lose a different flight's update. Use
  * one word AMO per changed slot rather than serializing vendor execution. */
@@ -401,28 +412,36 @@ static int s31_sm_tx_drain(void);
 
 static void s31_sm_tx_done(void *eb)
 {
-	unsigned int i;
+	unsigned int w;
 	const uint8_t *meta = (const void *)(uintptr_t)sm_get32(eb, 0x34);
 
-	for (i = 0; i < S31_SOFTMAC_PENDING; i++) {
-		if (s31_sm_flights[i].eb == eb) {
-			uint32_t cookie = s31_sm_flights[i].cookie;
-			s31_sm_key_pin_update(i, false);
+	for (w = 0; w < 2; w++) {
+		uint32_t active = __atomic_load_n(&s31_sm_flight_mask[w], __ATOMIC_ACQUIRE);
 
-			int rate = s31_sm_rate_index(meta[0x0c]);
-			if (meta[0x0c] >= 16 && meta[0x0c] <=
-			    ((sm_get32(meta, 0) & (1U << 31)) ? 25 : 23)) {
-				rate = ((sm_get32(meta, 0) & (1U << 31)) ?
-				S31_SOFTMAC_TX_HE_RATE : S31_SOFTMAC_TX_HT_RATE) | (meta[0x0c] - 16);
+		while (active) {
+			unsigned int bit = (unsigned int)__builtin_ctz(active);
+			unsigned int i = (w << 5) | bit;
 
+			active &= active - 1;
+			if (s31_sm_flights[i].eb == eb) {
+				uint32_t cookie = s31_sm_flights[i].cookie;
+				int rate = s31_sm_rate_index(meta[0x0c]);
+
+				s31_sm_key_pin_update(i, false);
+				if (meta[0x0c] >= 16 && meta[0x0c] <=
+				    ((sm_get32(meta, 0) & (1U << 31)) ? 25 : 23)) {
+					rate = ((sm_get32(meta, 0) & (1U << 31)) ?
+					S31_SOFTMAC_TX_HE_RATE : S31_SOFTMAC_TX_HT_RATE) | (meta[0x0c] - 16);
+				}
+				s31_sm_report(cookie, meta[0x13] == 1, rate < 0 ? 0 : rate,
+					      1U + meta[6] + meta[7]);
+				/* Publish slot credit only after every old-slot access. This
+				 * stage-0 callback does not establish EB/buffer recycle. */
+				__atomic_store_n(&s31_sm_flights[i].eb, NULL, __ATOMIC_RELEASE);
+				s31_sm_flight_bit_clear(i);
+				s31_rtos_tx_flight_return();
+				return;
 			}
-			s31_sm_report(cookie, meta[0x13] == 1, rate < 0 ? 0 : rate,
-				      1U + meta[6] + meta[7]);
-			/* Publish slot credit only after every old-slot access. This
-			 * stage-0 callback does not establish EB/buffer recycle. */
-			__atomic_store_n(&s31_sm_flights[i].eb, NULL, __ATOMIC_RELEASE);
-			s31_rtos_tx_flight_return();
-			break;
 		}
 	}
 }
@@ -671,7 +690,7 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 	struct s31_softmac_tx_header header;
 	const uint8_t *frame = view->prefix;
 	uint8_t *eb, *meta, *desc;
-	unsigned int i, len, hdrlen, flight_limit;
+	unsigned int i, len, hdrlen;
 	uint16_t fc;
 	bool qos;
 	bool ht, he;
@@ -709,9 +728,10 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 	hdrlen = 24 + (qos ? 2 : 0) + ((qos && (fc & 0x8000)) ? 4 : 0);
 	if (len < hdrlen || ((fc & 0x4000) && len < hdrlen + (mac_ccmp ? 8 : 16))) goto rejected;
 	if (mac_ccmp && (!(fc & 0x4000) || (frame[4] & 1) ||
-	    (fc & 0x0300) != 0x0100 || frame[hdrlen + 2] ||
+	    ((fc & 0x0300) != 0x0100 && (fc & 0x0300) != 0x0200) || frame[hdrlen + 2] ||
 	    (frame[hdrlen + 3] & 0x3f) != 0x20)) goto rejected;
-	if (ampdu && (!ht || !qos || (fc & 0x0300) != 0x0100 ||
+	if (ampdu && (!ht || !qos ||
+	    ((fc & 0x0300) != 0x0100 && (fc & 0x0300) != 0x0200) ||
 	    (frame[24] & 15) || !s31_sm_tx_peer || !s31_sm_tx_ba ||
 	    header.rate_index != s31_sm_tx_mcs ||
 	    memcmp(frame + 4, s31_sm_tx_ap, 6))) goto rejected;
@@ -731,14 +751,21 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 	    (frame[hdrlen + 3] >> 6) != s31_sm_key_id[4])) {
 		goto rejected;
 	}
-	flight_limit = S31_SOFTMAC_PENDING;
-	for (i = 0; i < flight_limit; i++)
-		if (!__atomic_load_n(&s31_sm_flights[i].eb, __ATOMIC_ACQUIRE))
-			break;
-	if (i == flight_limit) {
-		/* No cookie/descriptor was submitted. Preserve the Linux staging
-		 * slot until an in-flight completion makes room. */
-		return S31_WIFI_TX_RETRY_FLIGHT;
+	{
+		uint32_t free_lo = ~__atomic_load_n(&s31_sm_flight_mask[0], __ATOMIC_ACQUIRE);
+
+		if (free_lo) {
+			i = (unsigned int)__builtin_ctz(free_lo);
+		} else {
+			uint32_t free_hi = ~__atomic_load_n(&s31_sm_flight_mask[1], __ATOMIC_ACQUIRE);
+
+			if (!free_hi) {
+				/* No cookie/descriptor was submitted. Preserve the Linux staging
+				 * slot until an in-flight completion makes room. */
+				return S31_WIFI_TX_RETRY_FLIGHT;
+			}
+			i = 32U + (unsigned int)__builtin_ctz(free_hi);
+		}
 	}
 	/* Class 1 and metadata follow esp_wifi_80211_tx/output_raw_process. */
 	/* Live pp_wdev_funcs+392 resolves to ROM esf_buf_alloc. Both its
@@ -783,12 +810,12 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 	meta[0x0c] = ht ? 16 + header.rate_index : s31_sm_phy_rates[header.rate_index];
 	if (ht) {
 		/* HE-SU selects the native HE length/HESIG path through bit31.
-		 * Its format6/GI2 metadata encodes 1.6us. HT keeps its old ABI. */
+		 * Format6/GI1 metadata (0x31) encodes 2x LTF + 0.8us GI. HT keeps its old ABI. */
 		sm_put32(meta, 0, (sm_get32(meta, 0) & ~(1U << 22)) | (1U << 25));
 		sm_put32(meta, 8, sm_get32(meta, 8) & ~(1U << 15));
 		if (he) {
 			sm_put32(meta, 0, sm_get32(meta, 0) | (1U << 31));
-			meta[47] = (meta[47] & ~0x7bU) | 0x32U;
+			meta[47] = (meta[47] & ~0x7bU) | 0x31U;
 		} else {
 			sm_put32(meta, 0, sm_get32(meta, 0) & ~(1U << 31));
 			meta[47] &= ~0x80U;
@@ -808,6 +835,7 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 		(ht ? rc11NSchedTbl[8 - header.rate_index] : ic_get_default_sched())));
 	if (ampdu) s31_sm_tx_agg_prepare(eb, len, hdrlen);
 	s31_sm_flights[i] = (struct s31_sm_flight) { .eb = eb, .cookie = header.cookie };
+	s31_sm_flight_bit_set(i);
 	s31_sm_key_pin_update(i, mac_ccmp);
 	if (ampdu) s31_sm_tx_agg_flights |= UINT64_C(1) << i;
 	else s31_sm_tx_agg_flights &= ~(UINT64_C(1) << i);
@@ -819,6 +847,7 @@ static int s31_sm_send(const struct s31_softmac_tx_view *view, uint16_t view_siz
 		s31_sm_key_pin_update(i, false);
 		s31_sm_report(header.cookie, false, 0, 1);
 		__atomic_store_n(&s31_sm_flights[i].eb, NULL, __ATOMIC_RELEASE);
+		s31_sm_flight_bit_clear(i);
 		s31_rtos_tx_flight_return();
 	}
 	if (rc & 2) {
@@ -853,6 +882,7 @@ static __attribute__((noinline)) int s31_sm_tx_drain_in_pp(void *unused)
 			 * Prevent a late callback from reporting the same cookie twice;
 			 * the separate key bitmap stays pinned until both drains return. */
 			__atomic_store_n(&s31_sm_flights[i].eb, NULL, __ATOMIC_RELEASE);
+			s31_sm_flight_bit_clear(i);
 		}
 	ic_ampdu_op(0, 0, 0, 0);
 	s31_sm_tx_ba = false;
@@ -964,6 +994,8 @@ static int s31_sm_stop(void)
 		s31_wifi_start_requested = 0;
 		s31_wifi_start_complete = 0;
 		memset(s31_sm_flights, 0, sizeof(s31_sm_flights));
+		__atomic_store_n(&s31_sm_flight_mask[0], 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&s31_sm_flight_mask[1], 0, __ATOMIC_RELEASE);
 		s31_sm_key_pins_reset();
 		s31_sm_tx_peer = NULL;
 		s31_sm_tx_agg_flights = 0;
@@ -1006,6 +1038,7 @@ static int s31_sm_start(const struct s31_wifi_control *request)
 		((request->field & 2) ? WIFI_PROTOCOL_11AX : 0));
 	if (!rc) rc = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20);
 	if (!rc) rc = esp_wifi_set_ps(WIFI_PS_NONE);
+	if (!rc) esp_wifi_enable_rx_stbc(1);
 
 	if (!rc && !s31_sm_cb_registered) {
 		rc = ppRegisterTxCallback(s31_sm_tx_done, S31_SM_CB_INDEX, 0);
@@ -1068,12 +1101,12 @@ static int s31_sm_rx_ba(const struct s31_wifi_control *request)
 	unsigned int slot = request->field;
 	if (!s31_sm_active || slot >= 4) return ESP_ERR_INVALID_STATE;
 	if (request->operation == S31_WIFI_SOFTMAC_RX_BA_ADD &&
-	    (request->total > 15 || request->offset > 4095 ||
+	    (request->total > 15 || request->offset > 4095 || request->hidden > 1 ||
 	     !request->length || request->length > 64 || (request->mac[0] & 1)))
 		return ESP_ERR_INVALID_ARG;
 	g_osi_funcs_p->_mutex_lock(g_wifi_global_lock);
 	if (request->operation == S31_WIFI_SOFTMAC_RX_BA_ADD) {
-		hal_agreement_add_rx_ba(slot, 0, request->mac, request->total,
+		hal_agreement_add_rx_ba(slot, request->hidden, request->mac, request->total,
 			request->offset, request->length);
 		s31_sm_ba_mask |= 1U << slot;
 	} else {

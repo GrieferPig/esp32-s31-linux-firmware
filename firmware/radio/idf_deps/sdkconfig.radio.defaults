@@ -31,19 +31,18 @@ CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=y
 # before association with WPA2.  The relocated S-mode payload does not yet own
 # the AES peripheral handoff either, so keep WPA2 on mbedTLS software AES.
 # CONFIG_MBEDTLS_HARDWARE_AES is not set
-# Match the native S31 A2DP/Wi-Fi coexistence reference.  Linux owns its
-# separate netdev handoff reserve, so inflating IDF MAC queues only extends
-# queueing latency and consumes coexistence airtime without preventing Linux
-# RX-ring drops.
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+# Size IDF Wi-Fi MAC buffers (16 static RX / 64 dynamic RX / 64 dynamic TX)
+# and 32-frame TX/RX Block-Ack windows to support sustained HT20/HE20 A-MPDU
+# throughput alongside Bluetooth/WPAN coexistence.
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=64
 # CONFIG_ESP_WIFI_STATIC_TX_BUFFER is not set
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
-CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=64
 CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=y
-CONFIG_ESP_WIFI_TX_BA_WIN=6
+CONFIG_ESP_WIFI_TX_BA_WIN=32
 CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=y
-CONFIG_ESP_WIFI_RX_BA_WIN=6
+CONFIG_ESP_WIFI_RX_BA_WIN=32
 
 
 # Bluetooth controller-only build for the Linux VHCI transport.  The Linux

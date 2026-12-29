@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /* Pinned S31 IDF a602e67b private TRC/PP ABI. TID0 only, STA peer index0,
- * HT20 long GI or negotiated HE-SU20/GI1.6. Caller is a persistent native radio owner.
+ * HT20 SGI or negotiated HE-SU20 (2x LTF + 0.8us GI). Caller is a persistent native radio owner.
  * No worker, packet cache, deliberate aggregation delay or native key/PN.
  */
 extern void ic_set_trc(const void *);
 extern void ic_set_he_min_subframe_len_tab(unsigned);
-extern void ic_set_he_rts_threshold_bytes_tab(unsigned, unsigned);
+extern void hal_he_disable_rts_threshold(void);
 extern void hal_he_set_packet_padding_us(unsigned);
+extern int esp_wifi_cert_tx_ltf;
+extern int esp_wifi_cert_tx_gi;
 extern uint8_t *rc_get_sta_trc(unsigned);
 extern void ic_ampdu_op(unsigned, unsigned, unsigned, unsigned);
 extern unsigned ppSearchTxQueue(unsigned, unsigned, unsigned, unsigned);
@@ -36,7 +38,7 @@ static int s31_sm_tx_peer_add(const struct s31_wifi_control *r)
 	    r->total > 3 || r->length > 7 || r->hidden > 1 || (r->mac[0] & 1) ||
 	    !(r->mac[0] | r->mac[1] | r->mac[2] | r->mac[3] | r->mac[4] | r->mac[5]) ||
 	    (r->dtim_period != 2 && r->dtim_period != 4 &&
-	     r->dtim_period != 8 && r->dtim_period != 16))
+	     r->dtim_period != 8 && r->dtim_period != 16 && r->dtim_period != 32))
 		return ESP_ERR_INVALID_ARG;
 	g_osi_funcs_p->_mutex_lock(g_wifi_global_lock);
 	/* Do not reinitialize a native association or reuse an occupied TRC. */
@@ -45,18 +47,18 @@ static int s31_sm_tx_peer_add(const struct s31_wifi_control *r)
 	args[0] = 1;
 	sm_put32(args, 4, (uintptr_t)r->mac);
 	args[10] = r->offset;
-	args[12] = 2; /* Private TRC PHY: HT20 LGI=2, SGI=3; 4/5 select HT40.
+	args[12] = r->hidden ? 2 : 3; /* Private TRC PHY: HT20 LGI=2, SGI=3; 4/5 select HT40.
 	               * This is not the public wifi_phy_mode_t enumeration. */
 	sm_put32(args, 16, 40);
-	args[24] = 130; /* Highest 1-stream HT20 LGI rate, 65 Mbps in .5 Mbps. */
+	args[24] = 144; /* Highest 1-stream HT20 SGI rate, 72.2 Mbps in .5 Mbps. */
 	if (r->hidden) {
 		/* ic_set_sta keeps private PHY2 and supplies public mode7 in
 		 * args27/peer142. Private PHY6 is LR, not HE. */
 		args[24] = r->field == 9 ? 229 : r->field == 8 ? 206 : 172;
 		/* Pinned rcGet11AXHighestRateIdx accepts these MCS9/8/7 base
-		 * table entries. GI remains packet metadata, fixed to1.6us. */
+		 * table entries. GI is configured for 2x LTF + 0.8us GI. */
 		args[27] = 7;
-		args[28] = 2; /* IDF STA default packet padding =16us. */
+		args[28] = 1; /* 8us/4us PE duration instead of conservative 16us. */
 	}
 	args[25] = 1;
 	args[26] = r->total | (r->length << 2);
@@ -79,17 +81,19 @@ static int s31_sm_tx_peer_add(const struct s31_wifi_control *r)
 		args[0] = 0; ic_set_trc(args);
 		rc = ESP_ERR_NO_MEM; goto out;
 	}
-	/* Preserve fixed rates when rcGetSched attaches this peer. All three
-	 * private fixed-rate selectors are explicit; retry table matches the mode. */
+	/* Clear fixed-rate selector bits so rcGetSched uses native dynamic RC;
+	 * seed initial rate and retry table for the negotiated mode. */
 	memcpy(&peer_flags, peer + 12, sizeof(peer_flags));
-	sm_put16(peer, 12, peer_flags | 7U);
+	sm_put16(peer, 12, peer_flags & ~7U);
 	peer[8] = peer[9] = peer[10] = 16 + r->field;
 	sm_put32(peer, 100, (uintptr_t)(r->hidden ? rc11AXSchedTbl[10 - r->field] : rc11NSchedTbl[8 - r->field]));
 	sm_put32(peer, 104, sm_get32(peer, 100));
 	if (r->hidden) {
 		ic_set_he_min_subframe_len_tab(r->length);
-		ic_set_he_rts_threshold_bytes_tab(1023, 2);
-		hal_he_set_packet_padding_us(16);
+		hal_he_disable_rts_threshold();
+		hal_he_set_packet_padding_us(4);
+		esp_wifi_cert_tx_ltf = 2;
+		esp_wifi_cert_tx_gi = 1; /* HE-SU 2x LTF + 0.8us GI */
 	}
 	/* Respect negotiated length and bound native assembly memory/work.
 	 * PP also checks sequence distance against each head EB's MPDU cap. */

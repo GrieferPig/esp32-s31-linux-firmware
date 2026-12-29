@@ -413,6 +413,7 @@ static uint32_t s31_eap_lengths[S31_EAP_FIELDS];
 static uint32_t s31_eap_received[S31_EAP_FIELDS];
 static bool s31_eap_enabled;
 static int s31_wifi_start_requested;
+static uint8_t s31_wifi_channel;
 static int s31_wifi_start_complete;
 /* SoftMAC start/stop acknowledgements belong to this runtime, not a retained
  * boolean from a previous open. The default loop orders START before STOP;
@@ -1229,10 +1230,47 @@ static int s31_radio_wifi_feature_control(struct s31_wifi_control *request)
 				if (!rc)
 					s31_wifi_start_requested = 1;
 			}
-			if (!rc)
+			if (!rc) {
 				rc = esp_wifi_set_channel(request->channel, WIFI_SECOND_CHAN_NONE);
+				if (!rc)
+					s31_wifi_channel = request->channel;
+			}
 		}
 		break;
+	case S31_WIFI_SET_TX_POWER: {
+		int32_t qdbm = (int32_t)request->field;
+		int8_t actual = 0;
+
+		if (qdbm < 8)
+			qdbm = 8;
+		else if (qdbm > 84)
+			qdbm = 84;
+		if (!s31_wifi_start_requested) {
+			rc = esp_wifi_start();
+			if (!rc)
+				s31_wifi_start_requested = 1;
+		}
+		if (!rc) {
+			rc = esp_wifi_set_max_tx_power((int8_t)qdbm);
+			if (!rc && s31_wifi_channel >= 1 && s31_wifi_channel <= 13)
+				(void)esp_wifi_set_channel(s31_wifi_channel, WIFI_SECOND_CHAN_NONE);
+			if (!rc && esp_wifi_get_max_tx_power(&actual) == 0)
+				request->field = (uint32_t)(uint8_t)actual;
+		}
+		break;
+	}
+	case S31_WIFI_GET_TX_POWER: {
+		int8_t actual = 0;
+
+		if (!s31_wifi_start_requested) {
+			rc = ESP_ERR_WIFI_NOT_STARTED;
+		} else {
+			rc = esp_wifi_get_max_tx_power(&actual);
+			if (!rc)
+				request->field = (uint32_t)(uint8_t)actual;
+		}
+		break;
+	}
 	default:
 		rc = ESP_ERR_NOT_SUPPORTED;
 		break;

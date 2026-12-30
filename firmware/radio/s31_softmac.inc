@@ -425,15 +425,31 @@ static void s31_sm_tx_done(void *eb)
 			active &= active - 1;
 			if (s31_sm_flights[i].eb == eb) {
 				uint32_t cookie = s31_sm_flights[i].cookie;
-				int rate = s31_sm_rate_index(meta[0x0c]);
+				uint8_t phy = meta[0x0c];
+				bool is_he = (sm_get32(meta, 0) & (1U << 31)) != 0;
+				int rate = s31_sm_rate_index(phy);
 
 				s31_sm_key_pin_update(i, false);
-				if (meta[0x0c] >= 16 && meta[0x0c] <=
-				    ((sm_get32(meta, 0) & (1U << 31)) ? 25 : 23)) {
-					rate = ((sm_get32(meta, 0) & (1U << 31)) ?
-					S31_SOFTMAC_TX_HE_RATE : S31_SOFTMAC_TX_HT_RATE) | (meta[0x0c] - 16);
+				if (rate < 0 && phy >= 5 && phy <= 7) {
+					/* 11b short-preamble 2/5.5/11 Mbps -> legacy indices 1..3. */
+					rate = phy - 4;
+				} else if (phy >= 16 && phy <= (is_he ? 25 : 23)) {
+					rate = (is_he ? S31_SOFTMAC_TX_HE_RATE :
+						S31_SOFTMAC_TX_HT_RATE) | (phy - 16);
+				} else if (!is_he && phy >= 24 && phy <= 31) {
+					/* HT20 SGI (0x18..0x1f) -> report HT MCS0..7. */
+					rate = S31_SOFTMAC_TX_HT_RATE | (phy - 24);
+				} else if (phy >= 26 && phy <= 35) {
+					/* WIFI_PHY_RATE_MCS0..9_SGI (0x1a..0x23). */
+					unsigned int mcs = phy - 26;
+
+					if (is_he && mcs <= 9)
+						rate = S31_SOFTMAC_TX_HE_RATE | mcs;
+					else if (!is_he && mcs <= 7)
+						rate = S31_SOFTMAC_TX_HT_RATE | mcs;
 				}
-				s31_sm_report(cookie, meta[0x13] == 1, rate < 0 ? 0 : rate,
+				s31_sm_report(cookie, meta[0x13] == 1,
+					      rate < 0 ? 0xff : (uint8_t)rate,
 					      1U + meta[6] + meta[7]);
 				/* Publish slot credit only after every old-slot access. This
 				 * stage-0 callback does not establish EB/buffer recycle. */

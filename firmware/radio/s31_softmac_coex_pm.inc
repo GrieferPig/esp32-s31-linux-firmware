@@ -50,7 +50,10 @@ static __attribute__((noinline)) void s31_sm_coex_beacon(const uint8_t *frame)
   * the callback before this owner can overwrite the snapshot. Both objects
   * are persistent, including if teardown cancels the initiating task. */
  static s31_sm_wifi_ipc_t request = { .fn = s31_sm_coex_pm_start_in_owner };
- if (s31_sm_pm_owned ||
+ /* Skip SDK beacon-window PM when Bluetooth is not active; WIFI_PS_NONE
+  * stays awake continuously and avoids dropping software-paced AP beacons. */
+ if (!__atomic_load_n(&s31_radio_bt_active, __ATOMIC_ACQUIRE) ||
+     s31_sm_pm_owned ||
      !__atomic_load_n(&s31_sm_coex_saved, __ATOMIC_ACQUIRE) ||
      __atomic_load_n(&s31_sm_coex_state, __ATOMIC_RELAXED) != 2 ||
      memcmp(frame + 16, s31_sm_coex_bssid, 6)) return;

@@ -544,6 +544,8 @@ static void s31_wifi_monitor_rx(void *buffer, wifi_promiscuous_pkt_type_t type)
 		packet->rx_ctrl.sig_len, packet->rx_ctrl.channel, packet->rx_ctrl.rssi);
 }
 
+static bool s31_radio_bt_active;
+
 #include "s31_softmac.inc"
 
 static int s31_wifi_prepare(void)
@@ -1478,7 +1480,8 @@ void s31_radio_bt_enable_task(void *arg)
 	 * freshly selected phase and can starve Wi-Fi while BTDM is idle. */
 	if (rc == 0) {
 		rc = esp_vhci_host_register_callback(&s31_vhci_callbacks);
-
+		if (rc == 0)
+			__atomic_store_n(&s31_radio_bt_active, true, __ATOMIC_RELEASE);
 	}
 	s31_radio_report_bt_enable(rc);
 
@@ -1490,6 +1493,7 @@ void s31_radio_bt_disable_task(void *arg)
 
 	(void)arg;
 	s31_rtos_use_internal_stacks();
+	__atomic_store_n(&s31_radio_bt_active, false, __ATOMIC_RELEASE);
 	rc = esp_bt_controller_disable();
 
 	s31_radio_report_bt_disable(rc);
